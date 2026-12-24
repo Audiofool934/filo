@@ -9,9 +9,8 @@ If filo is not installed yet, start with the [installation guide](INSTALL.md).
 
 Click **ƒ** in the menu bar to open filo's card.
 
-- **Top row:** the current mode (**Automatic**, **Spotify profile**, **Manual rate**, or an experimental path), the connection switch, and the **•••** menu.
-- **Middle:** the sample rate in kHz and a one-line status.
-  The rate is the source's rate when filo knows it, and otherwise your output's current rate.
+- **Top row:** the sample rate menu, the connection switch, and the **•••** menu.
+- **Middle:** your output's current sample rate in kHz, a one-line status, and the track title or a short hint.
 - **Bottom row:** your player on the left and your output on the right.
   Click either one to change it.
 
@@ -20,6 +19,13 @@ The scenes are decoration, not quality grades.
 
 The **•••** menu opens **Connection details**, **Settings**, and **About filo** inside the card, opens your player, and quits filo.
 Click outside the card or press Escape to close it; the connection keeps running while the card is closed.
+
+The menu bar item also shows the state:
+
+- A dimmed **ƒ** means filo is off.
+- A dot beside **ƒ** means the card has something to explain.
+- Pointing at **ƒ** shows the status and your output's rate.
+- A right-click or Control-click opens a short menu that turns filo on or off, opens your player, opens Settings, and quits filo.
 
 ## Connecting
 
@@ -39,33 +45,46 @@ Turning the switch off, or quitting filo, restores the settings filo changed.
 
 | Card shows | Meaning |
 | --- | --- |
-| Ready to match | Disconnected, with an output selected. |
-| Choose an output | No output is selected, or the selected one is unplugged. |
+| Off | The switch is off, with an output selected. |
+| No output | No output is selected. |
 | Waiting for music | Connected; the player is not playing. |
 | Matched · 24-bit | The DAC's rate matches the source rate filo observed. The bit depth appears when the source depth is known. |
-| Manual rate | The rate you chose in Settings is applied; automatic detection is off. |
+| Manual rate | The rate you chose is applied; automatic detection is off. |
 | Spotify profile | Spotify's fixed 44.1 kHz profile is applied; tracks are not detected individually. |
-| Rate matched · depth limited | The rate matches, but the DAC offers no format with enough precision for the source's bit depth. Playback continues. |
-| Rate not supported | The source rate is not available on this output. The output stays at its current rate, and matching resumes with the next supported track. |
+| Rate matched, bit depth limited | The rate matches, but the DAC offers no format with enough precision for the source's bit depth. Playback continues. |
+| 384 kHz is not supported | The source rate is not available on this output. The output stays at its current rate, and matching resumes with the next supported track. |
 | Source unknown | filo has no usable format information for the current track, so the output rate is unchanged. Open **Connection details** for the reason. |
-| Check connection | filo cannot read the player's current playback information. |
-| Connection stopped | The connection ended, for example because the output was unplugged or changed outside filo. **Connection details** explains why. |
+| Detection unavailable | filo cannot read Music's decoder diagnostics. It tries again by itself, and local files can still match. |
+| Cannot read Music | filo cannot read the player's current playback information. It tries again by itself. |
+| Your DAC is not connected | filo is on and waits for your output to return. |
+| Paused for sleep | filo is on and reconnects when your Mac wakes. |
+| Connection stopped | The connection ended, for example because the output changed outside filo. **See why** opens the reason. |
 
-While filo works, the status briefly shows **Connecting**, **Matching output**, or **Disconnecting**.
+While filo works, the status briefly shows **Connecting**, **Reconnecting**, **Matching output**, or **Disconnecting**.
 
-**Connection details** shows the source format and its evidence (**Local file**, **Music decoder**, **Spotify music profile**, or **Manual selection**), the output's actual rate and format, and a sentence describing the current state.
+**Connection details** shows the source format and its evidence (**Local file**, **Music decoder**, **Music decoder, buffered early**, **Spotify music profile**, or **Manual selection**), the output's actual rate and format, and a sentence describing the current state.
+
+## Sample rate
+
+The menu at the top left of the card offers **Automatic** for Apple Music, **Spotify profile** for Spotify, or one of the sample rates your output reports.
+You can change it while filo is on.
+Choosing a rate turns off automatic detection until you switch back.
+Selecting a different player resets this to its default.
 
 ## Settings
 
-Open **••• → Settings** while disconnected.
+Open **••• → Settings**.
 
-- **Sample rate:** **Automatic** for Apple Music, **Spotify · 44.1 kHz** for Spotify, or one of the sample rates your output reports.
-  Choosing a rate turns off automatic detection until you switch back.
-  Selecting a different player resets this to its default.
+- **Open at login:** off by default.
+  macOS may ask you to allow filo in **System Settings → General → Login Items**.
+- **Reconnect automatically:** on by default.
+  See [Sleep, unplugging, and outside changes](#sleep-unplugging-and-outside-changes).
+- **Show sample rate in menu bar:** off by default.
+  The number beside **ƒ** is your output's current rate in kHz while filo is connected.
 - **Audio path:** **Format matching** (the default), or the experimental **Direct relay** and **Exclusive preview**.
   See [Audio paths](#audio-paths).
 
-Settings are locked while connected; turn the switch off to change them.
+Turn filo off to change the audio path; the other settings apply at once.
 
 ## How automatic detection works
 
@@ -77,22 +96,30 @@ filo uses two indirect sources of evidence:
    This takes priority, and a failed lookup is retried every five seconds while the format is unknown.
 2. **Music decoder.**
    For streamed lossless tracks, Music writes Apple Lossless decoder diagnostics to the system log.
-   filo accepts only a fresh diagnostic that appears close to a track change, and treats conflicting rates as unknown.
+   filo accepts a fresh diagnostic that appears close to a track change, and treats conflicting rates as unknown.
+   When Music prepares the next track early, filo keeps that one rate and uses it only if the current track plays to its end.
 
 This works for most lossless listening, with some limits:
 
 - Detection can arrive shortly after a track starts, so its opening may play at the previous rate.
-- Rapid skipping and Music's prebuffering of the next track can leave the format unknown.
+- Rapid skipping, and skipping away from a track after Music has prepared the next one, can leave the format unknown.
 - Streamed lossy (AAC) tracks produce no decoder evidence, so they stay unknown unless they are local files.
 - A short track can end before its format is detected.
 - Changing a DAC's hardware rate can briefly interrupt playback.
 
 filo follows rates both up and down; after a 192 kHz track, a 44.1 kHz track brings the DAC back to 44.1 kHz.
 While the format is unknown, the output stays at its current rate.
-If a track stays unknown, try another track, or disconnect, choose its rate manually, and reconnect.
+If a track stays unknown, try another track, or choose its rate at the top left of the card.
 
-If the decoder observer itself fails, the details page says **Automatic detection unavailable** until you reconnect.
+If the decoder observer itself fails, the card says **Detection unavailable** while filo tries again.
 Local files can still be matched in the meantime.
+
+### Local files and the rate Music opened with
+
+[LosslessSwitcher's developer reported in 2023](https://github.com/vincentneo/LosslessSwitcher/discussions/74) that Music converts local files to the output rate it saw when it opened.
+filo has not measured this on current versions of Music.
+When a local file plays and that earlier rate differs from your output's rate, **Connection details** says so.
+To rule it out, quit and reopen Music while your output is at the file's rate.
 
 ## Spotify
 
@@ -107,7 +134,7 @@ For a track whose integer bit depth is known, filo chooses among the formats you
 It prefers the exact integer depth, then the smallest format with enough precision.
 A 32-bit float format holds 24-bit integer audio exactly, so a 32-bit float output does not mean the recording has 32 bits of detail.
 
-If no advertised format has enough precision, the rate still matches and the card shows **Rate matched · depth limited**.
+If no advertised format has enough precision, the rate still matches and the card shows **Rate matched, bit depth limited**.
 Manual rates, Spotify's profile, floating-point local files, and tracks with unknown depth leave the output's bit depth unchanged.
 
 ## Listening settings in your player
@@ -142,16 +169,23 @@ Read the [Exclusive preview guide](EXCLUSIVE-PREVIEW.md) before trying Exclusive
 | Microphone | Opening BlackHole's virtual input; filo never selects a physical microphone. | Exclusive preview only. |
 
 filo reads your player's information without changing your library or playback.
-If you deny a permission, the details page explains which one is needed; enable it in **System Settings → Privacy & Security**, then reconnect.
+If you deny a permission, the details page explains which one is needed; enable it in **System Settings → Privacy & Security**.
 macOS names some of these sections differently across versions.
 filo never asks for administrator access and never installs a driver.
 
 ## Sleep, unplugging, and outside changes
 
-- **Sleep** disconnects filo; turn the switch on again after waking.
-- **Unplugging the DAC** stops the connection; reconnect after plugging it back in.
+- **Sleep** restores your output and pauses filo; it reconnects when your Mac wakes.
+- **Unplugging the DAC** or turning it off pauses filo; it reconnects when the DAC returns.
+  If you choose another output in the meantime, filo stays off and keeps your choice.
+  If the DAC keeps dropping, filo stops after four reconnections in a minute.
+- **Quitting filo** while it is on means that it reconnects the next time you open it.
 - **Changing the output elsewhere**, for example in Sound settings or Audio MIDI Setup, stops the connection and keeps your change.
   filo never overwrites a device, rate, or format that you or another app changed while it was connected.
+
+Reconnecting never starts playback.
+It applies to Format matching only; the experimental paths always wait for you.
+Turn off **Reconnect automatically** in Settings if you prefer to use the switch each time.
 
 filo identifies devices by their persistent identity, so a reconnected DAC is never confused with another device.
 
@@ -159,7 +193,8 @@ filo identifies devices by their persistent identity, so a reconnected DAC is ne
 
 Before changing any hardware setting, filo writes a small recovery record to `~/Library/Application Support/filo/connection.json`.
 If filo exits unexpectedly, reopening it restores the settings it still owns and removes the record.
-It does not reconnect or start playback on its own.
+If the output is not connected, filo moves the record to `connection.waiting.json` and restores that output when it returns.
+You can use another output meanwhile.
 Exclusive preview keeps additional records in `~/Library/Application Support/filo/exclusive-recovery/`; see the [Exclusive preview guide](EXCLUSIVE-PREVIEW.md#recovery).
 
 The records protect against a crash or forced quit, not against power loss.
@@ -171,14 +206,14 @@ Do not edit them while filo is connected.
 | --- | --- |
 | Your DAC is not listed | Check the cable and the DAC's USB DAC mode, then reopen the card. |
 | Details say filo supports outputs with one stereo stream | filo currently needs an output with exactly one two-channel stream; choose another output. |
-| **Source unknown** | Play another lossless track, or disconnect, choose the track's rate in Settings, and reconnect. |
-| Details say **Automatic detection unavailable** | Reconnect to restart detection, play a local file, or choose a rate manually. |
-| **Rate not supported** | Keep listening at the current rate; matching resumes when a supported track plays. |
-| Details ask you to allow filo to read the player | Enable filo for that player in **System Settings → Privacy & Security → Automation**, make sure the player is running, and reconnect. |
+| **Source unknown** | Play another lossless track, or choose the track's rate at the top left of the card. |
+| **Detection unavailable** | filo tries again by itself. Turn the switch off and on to restart detection at once, or choose a rate manually. |
+| A rate **is not supported** | Keep listening at the current rate; matching resumes when a supported track plays. |
+| Details ask you to allow filo to read the player | Enable filo for that player in **System Settings → Privacy & Security → Automation**, and make sure the player is running. |
 | Details say the output or rate changed outside filo | Your change was kept. Turn the switch on again to resume. |
 | Details say the output is using an exclusive format | Another app has exclusive control of the DAC; quit it or release the DAC, then reconnect. |
 | Details say another filo connection may be active | Quit the other copy of filo, then connect again. |
-| Details say a recovery record is retained | Reconnect the missing device; filo finishes restoring it when the device returns. |
+| Details say a recovery record is retained | Turn filo on again with the device connected; filo retries the restoration first. |
 | A brief gap when the rate changes | Normal for many DACs while they switch rates. |
 | Direct relay reports no audio callbacks | Allow system audio recording for filo, start playback, or use Format matching. |
 

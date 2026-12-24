@@ -54,7 +54,10 @@ An external change before the first write must not be overwritten or hidden beca
 Track successful or possibly effective writes for recovery, without treating an untouched already-matching rate as an owned change.
 On disconnect or quit, restore only still-owned changes; retain recovery information when a disconnected device prevents restoration.
 Unexpected process exit recovery must resolve persistent identities again, and a reused hardware object ID must never redirect a write to another device.
-Sleep, unplugging, or external route/rate changes end the connection and require an explicit reconnect.
+External route or rate changes end the connection and require an explicit reconnect.
+Sleep and unplugging pause it: restore or set aside the lease, then reconnect to the same UID after wake or return.
+Reconnecting is a user setting, never starts playback, never overrides another output that the user chose meanwhile, and stops for a device that keeps dropping.
+A record for a missing device must not block another output.
 
 ## Acceptance matrix
 
@@ -66,7 +69,12 @@ Automated tests use fake device access or fixture/helper processes and do not es
 | Local tracks change 192 → 44.1 → 48 kHz, including repeated metadata | Exactly the necessary rate changes occur, the output reflects each rate, and Format matching makes no audio-process discovery calls. | `ConnectionControllerTests` |
 | Decoder arrives late, lacks a timestamp, or repeats after a skip | Stale or malformed data does not become fresh; consumed evidence is not assigned twice. | `DecoderEventParserTests`, `PolicyTests` |
 | Rapid skips, prebuffering, conflicting rates, pause/resume | Ambiguity remains unknown until usable new evidence exists; local-file evidence keeps precedence. | `PolicyTests`, `SourceProcessingTests` |
-| Decoder observer fails at startup or while connected | Failure stays visible, late callbacks are ignored, and a readable current local file can still match. | `ConnectionControllerTests` |
+| Music logs the next track well before the current one ends | Keep the current rate; use the logged rate once after a natural end; discard it after a skip; stay unknown when candidates conflict. | `PolicyTests`, `ConnectionControllerTests` |
+| Unplug and return, including a default-output move just before removal | Pause without an error, reconnect by UID, and restore the original rate on disconnect. | `ConnectionControllerTests` |
+| Another output is used while a device is missing, or a record from an earlier version remains | The other output works, and the missing device is restored when it returns. | `ConnectionControllerTests` |
+| Sleep, dark wake, and wake | Restore before sleep, ignore a dark wake, and reconnect after the wake notification. | `ConnectionControllerTests` |
+| User picks another output, cancels, or turns reconnecting off while filo waits | filo stays off and keeps the user's output. | `ConnectionControllerTests` |
+| Decoder observer fails at startup or while connected | Failure stays visible, restarts are bounded, late callbacks are ignored, and a readable current local file can still match. | `ConnectionControllerTests` |
 | Unsupported source followed by a supported source | The unsupported rate is not written, the connection remains usable, and the next supported rate matches. | `ConnectionControllerTests`, `LeaseTests` |
 | External route/rate change before first write or during a no-op match | Stop management and preserve that change instead of silently taking ownership. | `ConnectionControllerTests`, `LeaseTests` |
 | Known depth, duplicate containers, unsupported precision, external depth changes, partial format restoration | Select only adequate advertised formats, avoid repeated writes, and preserve external changes. | `PhysicalFormatTests`, `ConnectionControllerTests`, `LocalFileFormatCacheTests` |

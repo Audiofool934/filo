@@ -63,8 +63,9 @@ Continue with the [user guide](USAGE.md) to learn what the card shows.
 | What you see | Try this |
 | --- | --- |
 | Your DAC is not in the output list | Check the cable and the DAC's USB DAC mode, then reopen the card. |
-| **Source unknown** | Play another lossless track, or disconnect and choose the track's rate manually in **••• → Settings**. |
-| **Connection stopped** after sleep or unplugging | Turn the switch on again. |
+| **Source unknown** | Play another lossless track, or choose the track's rate from the menu at the top left of the card. |
+| Your DAC **is not connected** | Plug it in or turn it on; filo reconnects by itself. |
+| **Connection stopped** | Choose **See why**, fix the cause, then turn the switch on again. |
 | A short silence when the rate changes | This is normal; many DACs pause briefly while they switch rates. |
 
 The [user guide's troubleshooting section](USAGE.md#troubleshooting) covers more cases.
@@ -74,17 +75,19 @@ The [user guide's troubleshooting section](USAGE.md#troubleshooting) covers more
 1. In the card, choose **••• → Quit filo**.
    Quitting ends the connection and restores the output settings filo changed.
 2. Install the new version as above, replacing the old app.
-3. Open filo and turn the switch on again.
+3. Open filo.
 
-Your player and output choices are remembered.
+Your choices are remembered.
+If filo was on when you quit version 1.2.0 or later, it reconnects by itself.
 
 ## Remove
 
-1. Choose **••• → Quit filo**, then move filo from Applications to the Trash.
+1. If you turned on **Open at login** in Settings, turn it off.
+   Then choose **••• → Quit filo**, and move filo from Applications to the Trash.
 2. Optionally, remove its remaining data:
    - `~/Library/Application Support/filo` holds recovery records.
      After a clean quit it contains at most an `exclusive-recovery` folder holding only a `session.lock` file.
-     If `connection.json` or other `.json` files remain, a restore is still pending: open filo once more, then quit again before deleting the folder.
+     If `connection.json` or other `.json` files remain, a restore is still pending: connect the DAC you used, open filo once more, then quit again before deleting the folder.
    - Remove saved preferences with `defaults delete blog.audiofool.filo`.
    - Remove filo from **System Settings → Privacy & Security** under Automation, and under Microphone or Screen & System Audio Recording if you tried the experimental paths.
 

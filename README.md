@@ -19,7 +19,8 @@ macOS 14.4 or later · Apple Silicon and Intel · Developer ID signed and notari
 
 - **Follows your music.** In Apple Music, filo matches supported sample rates both up and down, and picks an output format with enough precision for the track's known integer bit depth.
 - **Stays simple.** Choose your player and your DAC, then turn on one switch.
-- **Stays out of the way.** A small ƒ in the menu bar opens a fixed-size card; there is no Dock icon or main window.
+- **Stays connected.** filo reconnects after sleep, after you plug your DAC back in, and when you reopen it, and it can open at login.
+- **Stays out of the way.** A small ƒ in the menu bar opens a fixed-size card, and a right-click opens a short menu; there is no Dock icon or main window.
 - **Cleans up after itself.** Disconnecting or quitting restores the output settings filo changed, unless you changed them yourself in the meantime.
 - **Looks at home.** Native Liquid Glass on macOS 26, with material fallbacks on earlier versions, and a small listening scene for CD, studio, hi-fi, and higher rates.
 
@@ -31,7 +32,7 @@ The scenes are decoration, not sound-quality ratings.
 | --- | --- |
 | Apple Music | Matches the rate automatically, using the track's local file when Music exposes one, or Music's lossless decoder diagnostics otherwise. |
 | Spotify | Applies a fixed 44.1 kHz music profile. Spotify's per-track format is not detected. |
-| Either | Lets you pick a fixed rate manually in Settings. |
+| Either | Lets you pick a fixed rate at the top of the card. |
 
 When the source format is unknown or your DAC does not support it, filo leaves the output rate unchanged and says so on the card.
 
@@ -44,7 +45,7 @@ When the source format is unknown or your DAC does not support it, filo leaves t
 
 Connecting makes your DAC the Mac's default output.
 The default path needs no extra audio driver, recording permission, or administrator access.
-After sleep or unplugging the DAC, turn the switch on again.
+You can leave the switch on: filo waits while your Mac sleeps or your DAC is unplugged, then reconnects.
 See the [user guide](docs/USAGE.md) for statuses, settings, and troubleshooting.
 
 ## What "Matched" means
@@ -62,7 +63,7 @@ The [validation record](docs/VALIDATION.md) lists exactly what has and has not b
 
 filo has no accounts, analytics, or network features, and it never uploads or records your music.
 It reads playback state from your player through macOS Automation and keeps that information in memory.
-It saves only your player and output choices as app preferences, plus small recovery records that let it restore your output settings after an unexpected exit.
+It saves only your choices and whether it was on as app preferences, plus small recovery records that let it restore your output settings after an unexpected exit.
 
 ## Experimental audio paths
 

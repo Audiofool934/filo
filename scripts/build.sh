@@ -7,12 +7,15 @@ configuration="${CONFIGURATION:-release}"
 app_dir="${APP_DIR:-dist/filo.app}"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 if [[ "${1:-}" == "--universal" ]]; then
+    # The products folder differs between Swift versions, so ask for it.
+    bin_dirs=()
     for architecture in arm64 x86_64; do
-        triple="$architecture-apple-macosx14.4"
-        swift build -c "$configuration" --triple "$triple" --scratch-path ".build/$architecture"
+        build=(swift build -c "$configuration" --triple "$architecture-apple-macosx14.4" --scratch-path ".build/$architecture")
+        "${build[@]}"
+        bin_dirs+=("$("${build[@]}" --show-bin-path)")
     done
     for executable in filo filo-lab; do
-        lipo -create ".build/arm64/arm64-apple-macosx/$configuration/$executable" ".build/x86_64/x86_64-apple-macosx/$configuration/$executable" -output "$app_dir/Contents/MacOS/$executable"
+        lipo -create "${bin_dirs[0]}/$executable" "${bin_dirs[1]}/$executable" -output "$app_dir/Contents/MacOS/$executable"
     done
 elif [[ $# -eq 0 ]]; then
     swift build -c "$configuration"

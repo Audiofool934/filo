@@ -32,6 +32,7 @@ CI runs the XCTest suite and packaging on GitHub's macOS 15 ARM64 runners, which
 - Samples in the USB payload or inside the DAC.
 - Reliable detection for every track, including rapid skips, prebuffered transitions, and first plays of local files.
 - Other DACs, physical Intel Macs, macOS versions before 26 at runtime, physical hotplug, sleep and wake, and power loss.
+- Automatic matching during live Apple Music playback on macOS 27.
 
 The [Exclusive preview guide](EXCLUSIVE-PREVIEW.md#what-has-been-measured) explains the evidence levels, from matching configuration to receiver-side measurement.
 
@@ -58,6 +59,23 @@ The [Exclusive preview guide](EXCLUSIVE-PREVIEW.md#what-has-been-measured) expla
 | 2026-09-26 | [Spotify effects off](research/spotify-effects-off-observation.md) | Turning off Gapless and Automix did not prevent the onset. |
 
 Dates are local dates of the measurement or research; the linked documents give exact times and time zones.
+
+## 1.2.0 (unreleased)
+
+This version changes when a track's rate is known, keeps the connection across sleep and unplugging, and reworks the card and the menu bar item.
+The checks ran on 2026-12-24 on an Apple M6 Mac mini with macOS 27.0 and Music 1.7, using a test copy with its own bundle ID and home folder.
+
+- **Automated:** the build passed with warnings as errors, and all 152 XCTest cases passed.
+  The new cases use fake devices for unplugging, sleep, wake, relaunch, user takeover, repeated drops, helper restarts, and early decoder messages.
+- **Built-in speakers:** a manual 44.1 kHz choice changed the output from 48 to 44.1 kHz, and quitting restored 48 kHz, both by independent CoreAudio readback.
+- **Relaunch:** the test copy reconnected at launch without input, and quitting stopped its helpers and removed its recovery record.
+- **Menu bar:** in a fixture app with the production menu bar item, a left click opened the card, and right-click and Control-click opened the menu with the right items while on and off.
+- **First card:** a new installation opened its first card away from the menu bar item; the card now waits for the item, and a native window readback confirmed its place below it.
+- **Card:** native renders cover 14 states and the details, settings, and about pages in light and dark appearances.
+- **Packaging:** the universal build script now asks Swift for its products folder, because Swift 6.4.4 moved it; the arm64 and x86_64 app passed strict signature checks and was not notarized.
+- **Player scripts:** all five AppleScript sources compile against the installed Music and Spotify; they were not run against a playing track.
+
+Not checked: live playback in Music or Spotify, a USB DAC, physical unplugging, real sleep and wake, turning on **Open at login**, the first Automation prompt, Intel, and earlier macOS versions.
 
 ## 1.1.1 and 1.1.2
 

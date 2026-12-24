@@ -30,7 +30,7 @@ These steps were checked against Apple's documentation on 2026-09-27.
    Enter it only in the local secure prompt below, not in chat, source files, command arguments, or GitHub issue text.
 
    ```sh
-   xcrun notarytool store-credentials "filo-notary" \
+   xcrun notarytool store-credentials "mac-mini-notary" \
      --apple-id "YOUR_APPLE_ACCOUNT_EMAIL" \
      --team-id "YOUR_TEAM_ID"
    ```
@@ -45,7 +45,7 @@ The account setup and initial certificate creation are separate from this build 
 
 ```sh
 SIGNING_IDENTITY="Developer ID Application: YOUR NAME (TEAMID)" \
-  bash scripts/package-release.sh --notarize filo-notary
+  bash scripts/package-release.sh --notarize mac-mini-notary
 python3 scripts/verify-release.py --require-notarization
 ```
 
@@ -64,7 +64,7 @@ Publish the DMG as the main download and keep the ZIP as an alternative only aft
 If Apple rejects a submission, use the receipt's submission ID to retrieve the reason:
 
 ```sh
-xcrun notarytool log SUBMISSION_ID --keychain-profile filo-notary submission-log.json
+xcrun notarytool log SUBMISSION_ID --keychain-profile mac-mini-notary submission-log.json
 ```
 
 Fix the reported issue, rebuild, and resubmit.

@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import ServiceManagement
 import SwiftUI
 import FiloCore
 
@@ -13,7 +14,21 @@ final class AppModel: ObservableObject {
             if mode != oldValue { cancelPermissionPreflight(); publishSnapshot() }
         }
     }
-    @Published var rate: Double = 0
+    @Published private(set) var rate = UserDefaults.standard.double(forKey: "rate")
+    @Published var reconnects = UserDefaults.standard.object(forKey: "reconnects") as? Bool ?? true {
+        didSet {
+            guard reconnects != oldValue else { return }
+            UserDefaults.standard.set(reconnects, forKey: "reconnects")
+            controller.setReconnects(reconnects)
+        }
+    }
+    @Published var showsRate = UserDefaults.standard.bool(forKey: "showsRate") {
+        didSet { UserDefaults.standard.set(showsRate, forKey: "showsRate") }
+    }
+    @Published private(set) var opensAtLogin = SMAppService.mainApp.status == .enabled
+    @Published private(set) var loginNote: String?
+    /// Whether filo was on when it last quit.
+    private let wasOn = UserDefaults.standard.bool(forKey: "wasOn")
     private struct ConnectionIntent: Equatable {
         let source: MusicSource
         let outputUID: String
@@ -42,6 +57,13 @@ final class AppModel: ObservableObject {
     }
     var selectedOutput: OutputDevice? { snapshot.devices.first { $0.uid == outputUID } }
     var displayedOutput: OutputDevice? { snapshot.connected ? snapshot.output : selectedOutput }
+    /// Remembered, so an unplugged DAC still has a name.
+    var outputName: String? { selectedOutput?.name ?? (outputUID.isEmpty ? nil : UserDefaults.standard.string(forKey: "outputName")) }
+    /// The switch shows what the user asked for, including while filo waits for the output.
+    var isOn: Bool { snapshot.connected || snapshot.waiting != nil }
+    var status: ConnectionStatus {
+        ConnectionStatus(snapshot, source: source, output: outputName, outputPresent: selectedOutput != nil)
+    }
     var exclusiveSource: OutputDevice? { snapshot.devices.first(where: ConnectionController.isExclusiveSourceDevice) }
     var outputChoices: [OutputDevice] {
         snapshot.devices.filter { mode != .exclusive || !ConnectionController.isExclusiveSourceDevice($0) }
@@ -65,7 +87,31 @@ final class AppModel: ObservableObject {
             self.controllerSnapshot = value
             if value.error != nil || value.connected { self.cancelPermissionPreflight() }
             if self.outputUID.isEmpty { self.outputUID = value.devices.first(where: \.isDefault)?.uid ?? value.devices.first?.uid ?? "" }
+            if let name = self.selectedOutputName(in: value) { UserDefaults.standard.set(name, forKey: "outputName") }
+            if !value.busy { UserDefaults.standard.set(self.mode == .format && (value.connected || value.waiting != nil), forKey: "wasOn") }
             self.publishSnapshot()
+        }
+        controller.setReconnects(reconnects)
+    }
+    private func selectedOutputName(in value: ConnectionSnapshot) -> String? { value.devices.first { $0.uid == outputUID }?.name }
+    /// Picks up where filo left off. The output may appear later, as it often does at login.
+    func resumeLastConnection() {
+        guard reconnects, wasOn, !outputUID.isEmpty, let executable = Bundle.main.executableURL else { return }
+        controller.resume(source: source, outputUID: outputUID, outputName: outputName ?? "Your output",
+                          manualRate: rate == 0 ? nil : rate, executable: executable)
+    }
+    func refreshLoginItem() {
+        let status = SMAppService.mainApp.status
+        opensAtLogin = status == .enabled || status == .requiresApproval
+        loginNote = status == .requiresApproval ? "Allow filo in System Settings > General > Login Items." : nil
+    }
+    func setOpensAtLogin(_ value: Bool) {
+        do {
+            if value { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            refreshLoginItem()
+        } catch {
+            refreshLoginItem()
+            if loginNote == nil { loginNote = "macOS did not change this. Move filo to Applications, then try again." }
         }
     }
     func toggleConnection() {
@@ -74,7 +120,7 @@ final class AppModel: ObservableObject {
         if permissionToken != nil {
             cancelPermissionPreflight(); publishSnapshot(); return
         }
-        if snapshot.connected { controller.disconnect(); return }
+        if isOn { controller.disconnect(); return }
         guard !snapshot.busy, connectionRequirement == nil, let executable = Bundle.main.executableURL else { return }
         let intent = ConnectionIntent(source: source, outputUID: outputUID, mode: mode, rate: rate, executable: executable)
         if mode == .exclusive { preflightExclusivePermission(intent) }
@@ -82,19 +128,35 @@ final class AppModel: ObservableObject {
     }
     func select(source: MusicSource) {
         guard self.source != source, !snapshot.busy else { return }
-        self.source = source; rate = 0
+        self.source = source; setRate(0)
         UserDefaults.standard.set(source.rawValue, forKey: "source")
         reconnectIfNeeded()
     }
     func select(outputUID: String) {
         guard self.outputUID != outputUID, !snapshot.busy else { return }
         self.outputUID = outputUID
-        if rate != 0, !availableRates.contains(rate) { rate = 0 }
+        if rate != 0, !availableRates.contains(rate) { setRate(0) }
         UserDefaults.standard.set(outputUID, forKey: "outputUID")
         reconnectIfNeeded()
     }
+    func select(rate: Double) {
+        guard self.rate != rate, !snapshot.busy else { return }
+        setRate(rate)
+        reconnectIfNeeded()
+    }
+    private func setRate(_ value: Double) {
+        rate = value
+        UserDefaults.standard.set(value, forKey: "rate")
+    }
+    /// The virtual source and the DAC must both support the chosen rate.
+    func modeChanged() {
+        if !outputChoices.contains(where: { $0.uid == outputUID }) {
+            outputUID = outputChoices.first(where: \.isDefault)?.uid ?? outputChoices.first?.uid ?? ""
+        }
+        if rate != 0, !availableRates.contains(rate) { setRate(0) }
+    }
     private func reconnectIfNeeded() {
-        guard snapshot.connected, let executable = Bundle.main.executableURL else { return }
+        guard isOn, let executable = Bundle.main.executableURL else { return }
         connect(ConnectionIntent(source: source, outputUID: outputUID, mode: mode, rate: rate, executable: executable))
     }
     private func publishSnapshot() {
@@ -217,6 +279,8 @@ final class AppModel: ObservableObject {
         Output depth limited: \(snapshot.depthLimited)
         Selected target rate: \(snapshot.sourceFormat?.rate.description ?? "Unknown") Hz
         Evidence: \(snapshot.sourceFormat?.evidence.rawValue ?? "None")
+        Waiting: \(snapshot.waiting.map { "\($0)" } ?? "No")
+        Output rate when player opened: \(snapshot.playerOpenRate?.description ?? "Unknown") Hz
         Automatic detection error: \(snapshot.detectionError ?? "None")
         Unsupported source rate: \(snapshot.unsupportedRate?.description ?? "None") Hz
         Capture rate: \(snapshot.tapFormat?.rate.description ?? "Not active") Hz
@@ -250,17 +314,11 @@ final class AppModel: ObservableObject {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
-    private var item: NSStatusItem!
+    private var item: StatusItem!
     private lazy var panel = MenuBarPanel(content: FiloView(model: model))
     private var observers: [NSObjectProtocol] = []
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // The narrow f needs less horizontal padding than a square status item.
-        item = NSStatusBar.system.statusItem(withLength: 20)
-        item.button?.image = MenuBarIcon.make()
-        item.button?.imagePosition = .imageOnly
-        item.button?.toolTip = "filo"
-        item.button?.setAccessibilityLabel("filo")
-        item.button?.target = self; item.button?.action = #selector(togglePanel)
+        item = StatusItem(model: model) { [weak self] page in self?.togglePanel(page) }
         panel.onDismiss = { [weak self] in
             self?.model.panelVisible = false
             self?.item.button?.highlight(false)
@@ -271,6 +329,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
             self?.panel.dismiss(); self?.model.sleep()
         })
+        observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in self?.model.controller.wake() })
+        for (name, opened) in [(NSWorkspace.didLaunchApplicationNotification, true), (NSWorkspace.didTerminateApplicationNotification, false)] {
+            observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard let source = MusicSource.allCases.first(where: { $0.bundleID == app?.bundleIdentifier }) else { return }
+                if opened { self?.model.controller.playerOpened(source) } else { self?.model.controller.playerQuit(source) }
+            })
+        }
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in self?.panel.dismiss() })
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -281,19 +347,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.panel.dismiss()
         })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.panel.dismiss() })
-        if !UserDefaults.standard.bool(forKey: "hasOpenedPanel") { showPanel() }
+        model.resumeLastConnection()
+        if !UserDefaults.standard.bool(forKey: "hasOpenedPanel") { showFirstPanel() }
     }
-    @objc private func togglePanel() {
-        if panel.isVisible { panel.dismiss() } else { showPanel() }
+    /// macOS places a new menu bar item shortly after launch, so the first card waits for it.
+    private func showFirstPanel(attempts: Int = 20) {
+        guard attempts > 0, item.button.flatMap(MenuBarPanel.anchor) == nil else { showPanel(); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.showFirstPanel(attempts: attempts - 1) }
     }
-    private func showPanel() {
+    private func togglePanel(_ page: AppModel.PanelPage) {
+        if !panel.isVisible { showPanel(page) }
+        else if page == .main { panel.dismiss() }
+        else { model.page = page }
+    }
+    private func showPanel(_ page: AppModel.PanelPage = .main) {
         guard let button = item.button else { return }
         guard !panel.isVisible else {
             panel.makeKey()
             return
         }
-        model.page = .main
+        model.page = page
         model.panelVisible = true
+        model.refreshLoginItem()
         model.controller.refreshDevices()
         panel.show(below: button)
         button.highlight(true)
@@ -308,7 +383,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
             NotificationCenter.default.removeObserver(observer)
         }
-        NSStatusBar.system.removeStatusItem(item)
+        item.remove()
     }
 }
 

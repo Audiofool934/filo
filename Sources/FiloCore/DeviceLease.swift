@@ -51,6 +51,62 @@ public final class DeviceLease {
     private var changedDefault = false
     public init(access: DeviceAccess = SystemDeviceAccess(), journalURL: URL? = nil) {
         self.access = access; self.journalURL = journalURL
+        waitingUIDs = Set(waitingRecords().map(\.outputUID))
+    }
+
+    /// Records of outputs that were unplugged before they could be restored.
+    /// They live beside the journal, so one missing device never blocks the others.
+    private var waitingURL: URL? {
+        journalURL?.deletingPathExtension().appendingPathExtension("waiting.json")
+    }
+    private(set) var waitingUIDs: Set<String> = []
+    private func waitingRecords() -> [Record] {
+        guard let waitingURL, let data = try? Data(contentsOf: waitingURL) else { return [] }
+        return (try? JSONDecoder().decode([Record].self, from: data)) ?? []
+    }
+    private func saveWaiting(_ records: [Record]) throws {
+        guard let waitingURL else { return }
+        if records.isEmpty { try? FileManager.default.removeItem(at: waitingURL) }
+        else { try write(records, to: waitingURL) }
+        waitingUIDs = Set(records.map(\.outputUID))
+    }
+    private func write<T: Encodable>(_ value: T, to url: URL) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(value).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+    /// Sets aside the journal of an output that is no longer present. Returns whether nothing blocks a new connection.
+    @discardableResult func setAsideMissingOutput() -> Bool {
+        guard outputUID == nil, let journalURL, FileManager.default.fileExists(atPath: journalURL.path) else { return true }
+        guard let data = try? Data(contentsOf: journalURL),
+              var record = try? JSONDecoder().decode(Record.self, from: data),
+              record.ownerPID <= 0 || (kill(record.ownerPID, 0) != 0 && errno != EPERM),
+              let devices = try? access.devices(), !devices.contains(where: { $0.uid == record.outputUID }) else { return false }
+        var records = waitingRecords()
+        if let index = records.firstIndex(where: { $0.outputUID == record.outputUID }) {
+            // The oldest record holds the settings from before filo changed anything.
+            record.originalRate = records[index].originalRate; record.originalFormat = records[index].originalFormat
+            records.remove(at: index)
+        }
+        record.ownerPID = 0
+        do { try saveWaiting(records + [record]); try FileManager.default.removeItem(at: journalURL) } catch { return false }
+        return true
+    }
+    /// Restores outputs that came back. The journal is written first, so a crash in between cannot lose a record.
+    func recoverReturnedOutputs() -> [String] {
+        guard outputUID == nil, let journalURL, !waitingUIDs.isEmpty else { return [] }
+        guard let present = try? Set(access.devices().map(\.uid)) else { return [] }
+        for record in waitingRecords() where present.contains(record.outputUID) {
+            guard !FileManager.default.fileExists(atPath: journalURL.path) else { break }
+            do {
+                try write(record, to: journalURL)
+                try saveWaiting(waitingRecords().filter { $0.outputUID != record.outputUID })
+            } catch { return ["Could not update the output recovery record: \(error.localizedDescription)"] }
+            let errors = recoverOrphaned()
+            if !errors.isEmpty { return errors }
+        }
+        return []
     }
 
     private func persist(ownerPID: Int32 = getpid()) throws {
@@ -58,10 +114,7 @@ public final class DeviceLease {
         let record = Record(ownerPID: ownerPID, outputUID: outputUID, originalDefaultUID: originalDefaultUID,
                             originalRate: originalRate, lastRate: lastRate,
                             originalFormat: originalFormat, lastFormat: lastFormat, changedDefault: changedDefault)
-        try FileManager.default.createDirectory(at: journalURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(record).write(to: journalURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journalURL.path)
+        try write(record, to: journalURL)
     }
 
     /// After a crash, recover only a dead owner's changes that still match actual hardware state.

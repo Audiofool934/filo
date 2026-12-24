@@ -59,10 +59,14 @@ public struct PlayerState: Codable, Equatable {
     public var localBits: Int?
     public var processing: SourceProcessingState?
     public var error: String?
+    /// Seconds into the current track, and its length, at primaryObservedAt.
+    public var position: Double?
+    public var duration: Double?
     public init(playing: Bool = false, trackID: String? = nil, title: String? = nil,
                 volume: Int? = nil, localRate: Double? = nil, localBits: Int? = nil,
                 processing: SourceProcessingState? = nil, error: String? = nil,
-                primaryObservedAt: Date? = nil) {
+                primaryObservedAt: Date? = nil, position: Double? = nil, duration: Double? = nil) {
+        self.position = position; self.duration = duration
         self.playing = playing; self.trackID = trackID; self.title = title
         self.volume = volume; self.localRate = localRate; self.processing = processing; self.error = error
         self.primaryObservedAt = primaryObservedAt
@@ -122,6 +126,36 @@ enum LocalFileDepth {
     }
 }
 
+/// macOS answers a first Automation request only after the user does, which can take minutes.
+/// Asking on another thread keeps the helper replying, so the prompt is not mistaken for a stopped player.
+private final class AutomationAccess {
+    private let source: MusicSource
+    private var allowed = false
+    private var asked = false
+    init(source: MusicSource) { self.source = source }
+    /// Nil when scripts may run. The supplemental helper never asks, so one prompt appears.
+    func problem(asks: Bool) -> String? {
+        guard !allowed else { return nil }
+        switch Self.status(source.bundleID, ask: false) {
+        case OSStatus(errAEEventWouldRequireUserConsent):
+            if asks, !asked {
+                asked = true
+                let bundleID = source.bundleID
+                DispatchQueue.global(qos: .userInitiated).async { _ = Self.status(bundleID, ask: true) }
+            }
+            return "Choose Allow in the macOS prompt, so filo can read \(source.name)."
+        case OSStatus(errAEEventNotPermitted):
+            return "Allow filo to read \(source.name) in System Settings > Privacy & Security > Automation."
+        case noErr: allowed = true; return nil
+        default: return nil
+        }
+    }
+    private static func status(_ bundleID: String, ask: Bool) -> OSStatus {
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        return AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, ask)
+    }
+}
+
 /// Entry point for a persistent helper running NSAppleScript on its own main thread.
 /// The GUI remains responsive even while macOS asks for Automation permission.
 public enum PlayerHelper {
@@ -148,7 +182,13 @@ public enum PlayerHelper {
                     if trackIdentifier is "" or trackIdentifier is "0000000000000000" then
                         set trackIdentifier to (name of t) & "|" & (artist of t) & "|" & (album of t)
                     end if
-                    return {s, trackIdentifier, name of t, 0, v, ""}
+                    set p to ""
+                    set d to ""
+                    try
+                        set p to player position
+                        set d to duration of t
+                    end try
+                    return {s, trackIdentifier, name of t, p, v, d}
                 on error readMessage number readNumber
                     if readNumber is -1728 then return {s, "", "", 0, v, ""}
                     error readMessage number readNumber
@@ -243,6 +283,7 @@ public enum PlayerHelper {
             end tell
         end timeout
         """) : nil
+        let access = AutomationAccess(source: source)
         var localFormat = LocalFileFormatCache()
         var inspectedProcessingTrack: String?
         var processing = SourceProcessingState()
@@ -253,6 +294,7 @@ public enum PlayerHelper {
                 guard !NSRunningApplication.runningApplications(withBundleIdentifier: source.bundleID).isEmpty else {
                     return PlayerState(primaryObservedAt: observationStartedAt)
                 }
+                if let problem = access.problem(asks: request != "processing") { return PlayerState(error: problem) }
                 var error: NSDictionary?
                 guard let descriptor = script?.executeAndReturnError(&error), error == nil else {
                     let code = error?[NSAppleScript.errorNumber] as? Int
@@ -263,7 +305,8 @@ public enum PlayerHelper {
                 let title = descriptor.atIndex(3)?.stringValue
                 return PlayerState(playing: playing, trackID: id.isEmpty ? nil : id, title: title,
                                    volume: SourceProcessingState.integer(descriptor.atIndex(5)?.stringValue, in: 0...100),
-                                   primaryObservedAt: observationStartedAt)
+                                   primaryObservedAt: observationStartedAt,
+                                   position: seconds(descriptor.atIndex(4)), duration: seconds(descriptor.atIndex(6)))
             }
             guard request == "processing" else {
                 if source == .spotify, state.error == nil {
@@ -328,6 +371,12 @@ public enum PlayerHelper {
             send(state)
         }
     }
+    /// Numbers stay numeric here, because AppleScript text uses the user's decimal separator.
+    private static func seconds(_ descriptor: NSAppleEventDescriptor?) -> Double? {
+        guard let descriptor, [typeIEEE64BitFloatingPoint, typeIEEE32BitFloatingPoint, typeSInt32].contains(descriptor.descriptorType)
+        else { return nil }
+        return descriptor.coerce(toDescriptorType: typeIEEE64BitFloatingPoint)?.doubleValue
+    }
     private static func send(_ state: PlayerState) {
         if let data = try? JSONEncoder().encode(state) {
             FileHandle.standardOutput.write(data); FileHandle.standardOutput.write(Data([10]))
@@ -353,6 +402,9 @@ public final class PlayerReader {
     private var responseDeadline: DispatchWorkItem?
     private var generation: UInt64 = 0
     public var onState: ((PlayerState) -> Void)?
+    public var isRunning: Bool { process?.isRunning == true }
+    private var launch: (source: MusicSource, executable: URL)?
+    private var supplementalStartedAt = Date.distantPast
     public convenience init(queue: DispatchQueue) { self.init(queue: queue, supplemental: false, responseTimeout: 3) }
     /// Tests advance deadlines after a helper readiness reply, independently of process startup time.
     /// A supplied scheduler must execute its work items on the reader's queue.
@@ -379,7 +431,7 @@ public final class PlayerReader {
                 guard let self, self.generation == generation else { return }
                 self.buffer.append(data)
                 if self.buffer.count > 65536 {
-                    self.fail("Playback reader returned too much data. Reconnect filo.")
+                    self.fail("Playback reader returned too much data. filo will try again.")
                     return
                 }
                 while let newline = self.buffer.firstIndex(of: 10) {
@@ -387,7 +439,7 @@ public final class PlayerReader {
                     self.buffer.removeSubrange(...newline)
                     guard self.pending else { continue }
                     guard let state = try? JSONDecoder().decode(PlayerState.self, from: line) else {
-                        self.fail("Playback reader returned invalid information. Reconnect filo.")
+                        self.fail("Playback reader returned invalid information. filo will try again.")
                         return
                     }
                     self.finishRequest()
@@ -399,7 +451,7 @@ public final class PlayerReader {
         process.terminationHandler = { [weak self] _ in
             self?.queue.async { [weak self] in
                 guard let self, self.generation == generation else { return }
-                self.fail("Playback reader stopped. Reconnect filo.")
+                self.fail("Playback reader stopped. filo will try again.")
             }
         }
         self.process = process; self.input = input; self.output = output
@@ -416,6 +468,7 @@ public final class PlayerReader {
                 try reader.start(source: source, executable: executable)
                 supplementalReader = reader
             } catch { reader.stop() }
+            launch = (source, executable); supplementalStartedAt = Date()
         }
         request()
     }
@@ -424,6 +477,12 @@ public final class PlayerReader {
         onState?(supplementalReader == nil ? latestState : latestState.mergingSupplemental(latestSupplemental))
     }
     public func request() {
+        // Local-file evidence comes only from this helper, so a slow reply must not end it for the whole session.
+        if let supplementalReader, let launch, !supplementalReader.isRunning, isRunning,
+           Date().timeIntervalSince(supplementalStartedAt) > 30 {
+            supplementalStartedAt = Date()
+            try? supplementalReader.start(source: launch.source, executable: launch.executable)
+        }
         supplementalReader?.request()
         guard process?.isRunning == true, !pending else { return }
         pending = true
@@ -432,7 +491,7 @@ public final class PlayerReader {
         let deadline = DispatchWorkItem { [weak self] in
             guard let self, self.generation == generation,
                   self.pending, self.requestSequence == sequence else { return }
-            self.fail("Playback reader timed out. Reconnect filo.")
+            self.fail("Playback reader timed out. filo will try again.")
         }
         responseDeadline = deadline
         scheduleDeadline(.now() + responseTimeout, deadline)
