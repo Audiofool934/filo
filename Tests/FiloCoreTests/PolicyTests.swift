@@ -192,4 +192,66 @@ final class PolicyTests: XCTestCase {
         XCTAssertNil(policy.current)
     }
 
+    /// Plays A at 44.1 kHz to its end, with the given decoder logs in seconds from its start, then starts B.
+    private func advance(logs: [(Double, Double)], duration: Double = 240, changeAt: Double = 240,
+                         progress: Bool = true, localA: Bool = false) -> FormatPolicy {
+        let start = Date(timeIntervalSince1970: 1000)
+        var policy = FormatPolicy(), logs = logs
+        func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+        var time = 0.0
+        while time < changeAt {
+            policy.trackChanged(id: "A", playing: true, now: at(time), observedAt: at(time),
+                                position: progress ? time : nil, duration: progress ? duration : nil)
+            if localA { policy.useLocal(SourceFormat(rate: 44100, evidence: .localFile, observedAt: at(time))) }
+            while let next = logs.first, next.0 < time + 2 {
+                logs.removeFirst()
+                _ = policy.observe(SourceFormat(rate: next.1, bits: 24, evidence: .decoder, observedAt: at(next.0)), now: at(next.0 + 0.1))
+            }
+            time += 2
+        }
+        policy.trackChanged(id: "B", playing: true, now: at(changeAt), observedAt: at(changeAt), position: 0, duration: 200)
+        return policy
+    }
+    func testTrackBufferedEarlyMatchesWhenThePreviousTrackFinishes() {
+        for lead in [2.5, 5, 20, 60, 200] {
+            let policy = advance(logs: [(0.3, 44100), (240 - lead, 96000)])
+            XCTAssertEqual(policy.current?.rate, 96000, "logged \(lead) seconds early")
+            XCTAssertEqual(policy.current?.bits, 24)
+            XCTAssertEqual(policy.current?.evidence, .decoderAhead)
+        }
+        XCTAssertEqual(advance(logs: [(100, 96000)], localA: true).current?.rate, 96000)
+        // A 12 second crossfade starts B before A's own end.
+        XCTAssertEqual(advance(logs: [(0.3, 44100), (100, 96000)], changeAt: 228).current?.rate, 96000)
+    }
+    func testBufferedTrackIsNotAssumedAfterASkipOrWithoutProgress() {
+        XCTAssertNil(advance(logs: [(0.3, 44100), (60, 96000)], changeAt: 120).current)
+        XCTAssertNil(advance(logs: [(0.3, 44100), (60, 96000)], progress: false).current)
+    }
+    func testContradictoryBufferedRatesStayUnknown() {
+        XCTAssertNil(advance(logs: [(0.3, 44100), (60, 96000), (90, 48000)]).current)
+        // The current track's rate after another one can be a seek or a new queue.
+        XCTAssertNil(advance(logs: [(0.3, 44100), (60, 96000), (90, 44100)]).current)
+        // A seek before the next track is buffered does not hide it.
+        XCTAssertEqual(advance(logs: [(0.3, 44100), (60, 44100), (90, 96000)]).current?.rate, 96000)
+    }
+    func testFreshEvidenceConfirmsOrDisputesTheBufferedRate() {
+        let start = Date(timeIntervalSince1970: 1240)
+        func fresh(_ rate: Double) -> SourceFormat { SourceFormat(rate: rate, evidence: .decoder, observedAt: start.addingTimeInterval(0.5)) }
+        var confirmed = advance(logs: [(100, 96000)])
+        XCTAssertEqual(confirmed.observe(fresh(96000), now: start.addingTimeInterval(0.6))?.evidence, .decoder)
+        var disputed = advance(logs: [(100, 96000)])
+        XCTAssertNil(disputed.observe(fresh(44100), now: start.addingTimeInterval(0.6)))
+        XCTAssertNil(disputed.current)
+    }
+    func testBufferedRateIsUsedForOneTrackOnly() {
+        var policy = advance(logs: [(100, 96000)])
+        let start = Date(timeIntervalSince1970: 1240)
+        for second in stride(from: 2.0, to: 200, by: 2) {
+            let time = start.addingTimeInterval(second)
+            policy.trackChanged(id: "B", playing: true, now: time, observedAt: time, position: second, duration: 200)
+        }
+        let end = start.addingTimeInterval(200)
+        policy.trackChanged(id: "C", playing: true, now: end, observedAt: end, position: 0, duration: 100)
+        XCTAssertNil(policy.current)
+    }
 }

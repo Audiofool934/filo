@@ -3,6 +3,7 @@ import CoreAudio
 
 protocol PlaybackReading: AnyObject {
     var onState: ((PlayerState) -> Void)? { get set }
+    var isRunning: Bool { get }
     func start(source: MusicSource, executable: URL) throws
     func request()
     func stop()
@@ -45,10 +46,16 @@ enum ExclusivePlaybackPolicy {
     }
 }
 
+/// Why a connection that is still switched on is paused.
+public enum WaitReason: Equatable { case output, sleep }
+
 public struct ConnectionSnapshot: Equatable {
     public var devices: [OutputDevice] = []
     public var connected = false
     public var busy = false
+    public var waiting: WaitReason?
+    /// The output rate when the player was opened, as far as filo knows.
+    public var playerOpenRate: Double?
     public var title = "Ready when you are"
     public var detail = "Choose your music app and output, then connect."
     public var sourceFormat: SourceFormat?
@@ -102,6 +109,33 @@ public final class ConnectionController {
     private var lastCallbackProgress = Date.distantPast
     private var lastRate: Double?
     private var lastClockPublish: TimeInterval = 0
+    /// What the user switched on. It outlives sleep and unplugging, and ends when the user or another app takes over.
+    private struct Intent {
+        let source: MusicSource, outputUID: String, outputName: String
+        let mode: ConnectionMode, manualRate: Double?, executable: URL
+    }
+    private struct Waiting {
+        let intent: Intent
+        var since: Date
+        /// The output macOS fell back to. A different choice made meanwhile is the user's.
+        var fallbackUID: String?
+        /// At launch there is no earlier output to compare with.
+        var fromLaunch = false
+        var attempts = 0
+    }
+    private var intent: Intent?
+    private var waiting: Waiting?
+    private var stopped: (intent: Intent, at: Date)?
+    private var resumedAt: [Date] = []
+    private var resumeScheduled = false
+    private var asleep = false
+    private var reconnects = true
+    private var connection = 0
+    private var readerRetries = 0
+    private var monitorRetries = 0
+    private var openRates: [MusicSource: Double] = [:]
+    private let schedule: (TimeInterval, @escaping () -> Void) -> Void
+    private let clock: () -> Date
     public var onSnapshot: ((ConnectionSnapshot) -> Void)?
 
     public static func isExclusiveSourceDevice(_ device: OutputDevice) -> Bool {
@@ -120,8 +154,12 @@ public final class ConnectionController {
          monitorFactory: (DispatchQueue) -> DecoderObserving,
          readerFactory: (DispatchQueue) -> PlaybackReading,
          processList: @escaping () throws -> [AudioProcess] = { [] },
-         recoverExclusive: @escaping () -> [String] = { [] }, automaticallyPoll: Bool = false) {
+         recoverExclusive: @escaping () -> [String] = { [] }, automaticallyPoll: Bool = false,
+         schedule: ((TimeInterval, @escaping () -> Void) -> Void)? = nil, clock: @escaping () -> Date = Date.init) {
         self.access = access
+        self.clock = clock
+        let queue = queue
+        self.schedule = schedule ?? { delay, work in queue.asyncAfter(deadline: .now() + delay, execute: work) }
         self.automaticallyPoll = automaticallyPoll
         self.lease = DeviceLease(access: access, journalURL: journalURL)
         self.processList = processList
@@ -133,7 +171,8 @@ public final class ConnectionController {
             guard let self, self.snapshot.connected else { return }
             self.snapshot.detectionError = error
             self.policy.reset()
-            if self.snapshot.sourceFormat?.evidence == .decoder {
+            self.retryDetection()
+            if self.snapshot.sourceFormat?.evidence.isDecoder == true {
                 self.snapshot.sourceFormat = nil
                 if self.mode == .exclusive {
                     do { try self.stopSegment("Source-format detection stopped. Reconnect to resume automatic detection.") }
@@ -158,6 +197,7 @@ public final class ConnectionController {
         // Observation timestamps are evidence for policy, not changes to the visible UI.
         var visible = snapshot
         visible.player.primaryObservedAt = nil
+        visible.player.position = nil
         visible.player.processing?.observedAt = nil
         visible.player.processing?.trackObservedAt = nil
         visible.sourceFormat?.observedAt = .distantPast
@@ -190,61 +230,213 @@ public final class ConnectionController {
     private func recoverOrphaned() {
         // A route must not return to a DAC whose non-mixable format is still leased.
         var errors = recoverExclusive()
-        if errors.isEmpty { errors += lease.recoverOrphaned() }
+        if errors.isEmpty {
+            lease.setAsideMissingOutput()
+            errors += lease.recoverOrphaned()
+            if errors.isEmpty { errors += lease.recoverReturnedOutputs() }
+        }
         snapshot.error = errors.isEmpty ? nil : errors.joined(separator: " ")
         if !errors.isEmpty { snapshot.title = "Recovery needed" }
     }
     public func connect(source: MusicSource, outputUID: String, mode: ConnectionMode, manualRate: Double?, executable: URL) {
         queue.async {
-            self.stopConnection()
-            if self.snapshot.error != nil { self.snapshot.title = "Recovery needed"; self.publish(); return }
-            self.recoverOrphaned()
-            if self.snapshot.error != nil { self.publish(); return }
-            self.source = source; self.selectedUID = outputUID; self.mode = mode; self.manualRate = manualRate
-            self.snapshot.busy = true; self.snapshot.error = nil; self.snapshot.title = "Connecting"; self.publish()
-            do {
-                let devices = try self.access.devices()
-                guard let output = devices.first(where: { $0.uid == outputUID }) else { throw AudioFailure("Connect your output device and try again.") }
-                guard output.formats.count == 1, output.formats[0].channels == 2 else {
-                    throw AudioFailure("filo currently supports outputs with one stereo stream.")
-                }
-                let route: OutputDevice
-                if mode == .exclusive {
-                    guard let virtual = devices.first(where: Self.isExclusiveSourceDevice) else {
-                        throw AudioFailure("Exclusive preview needs BlackHole 2ch installed. Choose Format matching or install BlackHole, then reconnect.")
-                    }
-                    guard virtual.uid != output.uid else { throw AudioFailure("Choose your physical DAC as the output. BlackHole is the separate source route.") }
-                    route = virtual
-                    self.snapshot.virtualSource = virtual
-                    self.snapshot.segmentNote = "A new relay segment begins when the source is ready. Capture of the first source sample and the DAC input remain unverified."
-                } else { route = output }
-                // Exclusive mode leases the virtual source route. The session separately owns the DAC.
-                try self.lease.begin(output: route)
-                self.snapshot.connected = true; self.snapshot.output = output
-                self.startPolling()
-                self.policy.reset(); self.lastRate = route.rate
-                if source == .appleMusic && manualRate == nil {
-                    do { try self.monitor.start() }
-                    catch { self.snapshot.detectionError = error.localizedDescription }
-                }
-                try self.reader.start(source: source, executable: executable)
-                if let manualRate { try self.apply(SourceFormat(rate: manualRate, evidence: .manual)) }
-                else if source == .spotify { try self.apply(SourceFormat(rate: 44100, evidence: .spotifyPolicy)) }
-                self.snapshot.busy = false
-                self.snapshot.title = "Waiting for music"; self.snapshot.detail = "Play a track in \(source.name)."
-                self.poll()
-            } catch { self.fail(error.localizedDescription) }
+            self.waiting = nil; self.stopped = nil; self.resumedAt = []
+            let name = self.snapshot.devices.first { $0.uid == outputUID }?.name ?? "your output"
+            self.open(Intent(source: source, outputUID: outputUID, outputName: name, mode: mode,
+                             manualRate: manualRate, executable: executable))
         }
     }
+    /// Continues a connection from an earlier launch. The output may still be starting, asleep, or unplugged.
+    public func resume(source: MusicSource, outputUID: String, outputName: String, manualRate: Double?, executable: URL) {
+        queue.async {
+            guard !self.snapshot.connected, self.waiting == nil, self.snapshot.error == nil else { return }
+            self.beginWaiting(Waiting(intent: Intent(source: source, outputUID: outputUID, outputName: outputName, mode: .format,
+                                                     manualRate: manualRate, executable: executable), since: self.clock(), fromLaunch: true), reason: .output)
+            self.poll(requestPlayback: false)
+        }
+    }
+    /// Only Format matching reconnects by itself. The experimental paths take over audio and stay deliberate.
+    public func setReconnects(_ value: Bool) {
+        queue.async {
+            self.reconnects = value
+            if !value, self.waiting != nil { self.stopWaiting(); self.publish() }
+        }
+    }
+    private func open(_ intent: Intent) {
+        stopConnection()
+        snapshot.waiting = nil
+        if snapshot.error != nil { snapshot.title = "Recovery needed"; publish(); return }
+        recoverOrphaned()
+        if snapshot.error != nil { publish(); return }
+        self.intent = intent
+        source = intent.source; selectedUID = intent.outputUID; mode = intent.mode; manualRate = intent.manualRate
+        snapshot.busy = true; snapshot.error = nil; snapshot.title = "Connecting"; publish()
+        do {
+            let devices = try access.devices()
+            guard let output = devices.first(where: { $0.uid == intent.outputUID }) else { throw AudioFailure("Connect your output device and try again.") }
+            guard output.formats.count == 1, output.formats[0].channels == 2 else {
+                throw AudioFailure("filo currently supports outputs with one stereo stream.")
+            }
+            let route: OutputDevice
+            if mode == .exclusive {
+                guard let virtual = devices.first(where: Self.isExclusiveSourceDevice) else {
+                    throw AudioFailure("Exclusive preview needs BlackHole 2ch installed. Choose Format matching or install BlackHole, then reconnect.")
+                }
+                guard virtual.uid != output.uid else { throw AudioFailure("Choose your physical DAC as the output. BlackHole is the separate source route.") }
+                route = virtual
+                snapshot.virtualSource = virtual
+                snapshot.segmentNote = "A new relay segment begins when the source is ready. Capture of the first source sample and the DAC input remain unverified."
+            } else { route = output }
+            // Music may already have been open, so the rate before filo changes anything is the best estimate.
+            if openRates[source] == nil { openRates[source] = devices.first(where: \.isDefault)?.rate }
+            snapshot.playerOpenRate = openRates[source]
+            // Exclusive mode leases the virtual source route. The session separately owns the DAC.
+            try lease.begin(output: route)
+            snapshot.connected = true; snapshot.output = output
+            startPolling()
+            policy.reset(); lastRate = route.rate
+            if source == .appleMusic && manualRate == nil {
+                do { try monitor.start() }
+                catch { snapshot.detectionError = error.localizedDescription; retryDetection() }
+            }
+            try reader.start(source: source, executable: intent.executable)
+            if let manualRate { try apply(SourceFormat(rate: manualRate, evidence: .manual)) }
+            else if source == .spotify { try apply(SourceFormat(rate: 44100, evidence: .spotifyPolicy)) }
+            snapshot.busy = false
+            snapshot.title = "Waiting for music"; snapshot.detail = "Play a track in \(source.name)."
+            poll()
+        } catch { fail(error.localizedDescription) }
+    }
+
+    // MARK: Staying connected
+
+    private var name: String { waiting?.intent.outputName ?? intent?.outputName ?? "your output" }
+    private func beginWaiting(_ value: Waiting, reason: WaitReason) {
+        guard lease.setAsideMissingOutput() else { publish(); return }
+        waiting = value; intent = nil
+        snapshot.waiting = reason; snapshot.error = nil; snapshot.busy = false
+        snapshot.title = "Waiting for \(value.intent.outputName)"
+        snapshot.detail = reason == .sleep ? "Paused for sleep. filo reconnects when your Mac wakes."
+            : "\(value.intent.outputName) is not connected. filo reconnects when it returns."
+        publish()
+    }
+    private func stopWaiting(_ detail: String? = nil) {
+        waiting = nil; snapshot.waiting = nil
+        snapshot.title = "Ready when you are"
+        snapshot.detail = detail ?? "Choose your music app and output, then connect."
+    }
+    private func outputDisappeared() {
+        guard reconnects, mode == .format, let intent else {
+            fail("The output was disconnected. Reconnect the device, then connect filo again."); return
+        }
+        // Some DACs leave the bus while they change rate. Do not chase one that never settles.
+        let now = clock()
+        resumedAt.removeAll { now.timeIntervalSince($0) > 60 }
+        guard resumedAt.count < 4 else {
+            fail("\(intent.outputName) keeps disconnecting. Check its cable and power, then turn filo on again."); return
+        }
+        stopConnection()
+        beginWaiting(Waiting(intent: intent, since: now, fallbackUID: defaultUID), reason: .output)
+    }
+    private var defaultUID: String? { (try? access.devices())?.first(where: \.isDefault)?.uid }
+    /// Runs on every hardware change while disconnected.
+    private func idle() {
+        let present = Set(snapshot.devices.map(\.uid))
+        if waiting == nil, !lease.waitingUIDs.isDisjoint(with: present) {
+            let (title, error) = (snapshot.title, snapshot.error)
+            recoverOrphaned()
+            if snapshot.error == nil, error != nil { snapshot.title = title; snapshot.error = error }
+        }
+        // macOS can move the default output just before an unplugged device disappears.
+        if let last = stopped, reconnects, last.intent.mode == .format, !present.contains(last.intent.outputUID) {
+            stopped = nil
+            if clock().timeIntervalSince(last.at) < 3 {
+                beginWaiting(Waiting(intent: last.intent, since: clock(), fallbackUID: defaultUID), reason: .output)
+            }
+        }
+        guard var waiting, !asleep else { return }
+        let target = waiting.intent.outputUID
+        if !waiting.fromLaunch, let current = snapshot.devices.first(where: \.isDefault)?.uid,
+           current != target, current != waiting.fallbackUID {
+            if let fallback = waiting.fallbackUID, present.contains(fallback), clock().timeIntervalSince(waiting.since) > 3 {
+                stopWaiting("You chose another output, so filo stayed off."); return
+            }
+            waiting.fallbackUID = current; self.waiting = waiting
+        }
+        guard let output = snapshot.devices.first(where: { $0.uid == target }), output.formats.count == 1,
+              output.formats[0].channels == 2, !resumeScheduled else { return }
+        resumeScheduled = true
+        // A returning device announces itself before all of its properties are ready.
+        schedule(waiting.attempts == 0 ? 1 : 3) { [weak self] in
+            guard let self else { return }
+            self.resumeScheduled = false
+            guard var waiting = self.waiting, waiting.intent.outputUID == target, !self.asleep,
+                  (try? self.access.devices())?.contains(where: { $0.uid == target }) == true else { return }
+            self.waiting = nil
+            self.open(waiting.intent)
+            if self.snapshot.connected { self.resumedAt.append(self.clock()); return }
+            waiting.attempts += 1
+            guard waiting.attempts < 3 else { return }
+            self.stopped = nil
+            self.beginWaiting(waiting, reason: .output)
+            self.poll(requestPlayback: false)
+        }
+    }
+    private func retryReader() {
+        let id = connection
+        readerRetries += 1
+        schedule(readerRetries == 1 ? 5 : 30) { [weak self] in
+            guard let self, self.snapshot.connected, self.connection == id, !self.reader.isRunning, let intent = self.intent else { return }
+            do { try self.reader.start(source: intent.source, executable: intent.executable) } catch { self.retryReader() }
+        }
+    }
+    private func retryDetection() {
+        guard monitorRetries < 5 else { return }
+        let id = connection
+        monitorRetries += 1
+        schedule(monitorRetries == 1 ? 10 : 60) { [weak self] in
+            guard let self, self.snapshot.connected, self.connection == id, self.snapshot.detectionError != nil else { return }
+            do { try self.monitor.start(); self.snapshot.detectionError = nil; self.updateStatus(); self.publish() }
+            catch { self.retryDetection() }
+        }
+    }
+    /// Music is reported to keep converting local files to the rate the output had when Music opened.
+    public func playerOpened(_ source: MusicSource) {
+        queue.async {
+            self.openRates[source] = (try? self.access.devices())?.first(where: \.isDefault)?.rate
+            guard self.snapshot.connected, self.source == source else { return }
+            self.snapshot.playerOpenRate = self.openRates[source]; self.publish()
+        }
+    }
+    public func playerQuit(_ source: MusicSource) { queue.async { self.openRates[source] = nil } }
+
     public func disconnect() {
         queue.async {
+            if self.waiting != nil { self.stopWaiting(); self.publish(); return }
             self.snapshot.busy = true; self.snapshot.title = "Disconnecting"; self.publish()
             self.stopConnection(); self.poll(requestPlayback: false)
         }
     }
     public func sourceDidChange() { queue.async { if self.snapshot.connected { self.reader.request() } } }
     public func refreshDevices() { queue.async { self.poll(requestPlayback: false) } }
-    public func sleep() { queue.async { self.stopConnection(); self.snapshot.detail = "Disconnected for sleep. Reconnect when you are ready."; self.publish() } }
+    /// Synchronous, so the output is restored before the Mac sleeps.
+    public func sleep() {
+        queue.sync {
+            asleep = true
+            guard snapshot.connected else { return }
+            let intent = mode == .format && reconnects ? intent : nil
+            stopConnection()
+            guard snapshot.error == nil else { publish(); return }
+            if let intent { beginWaiting(Waiting(intent: intent, since: clock(), fallbackUID: defaultUID), reason: .sleep) }
+            else { snapshot.detail = "Disconnected for sleep. Reconnect when you are ready."; publish() }
+        }
+    }
+    public func wake() {
+        queue.async {
+            self.asleep = false; self.waiting?.since = self.clock()
+            self.poll(requestPlayback: false)
+        }
+    }
     public func shutdown() {
         queue.sync {
             hardwareMonitor?.stop(); hardwareMonitor = nil
@@ -278,7 +470,8 @@ public final class ConnectionController {
         var restorationErrors = stopAudio()
         monitor.stop(); reader.stop()
         if restorationErrors.isEmpty { restorationErrors += lease.restore() }
-        snapshot.connected = false; snapshot.busy = false
+        intent = nil; connection += 1; readerRetries = 0; monitorRetries = 0
+        snapshot.connected = false; snapshot.busy = false; snapshot.playerOpenRate = nil
         snapshot.sourceFormat = nil; snapshot.metrics = nil; snapshot.exclusiveMetrics = nil
         snapshot.virtualSource = nil; snapshot.player = PlayerState()
         snapshot.processingSummary = nil; snapshot.unverifiedControls = []; snapshot.segmentNote = nil
@@ -290,6 +483,7 @@ public final class ConnectionController {
         policy.reset(); lastRate = nil; lastCallbackCount = 0
     }
     private func fail(_ message: String) {
+        if let intent { stopped = (intent, clock()) }
         let lastExclusiveMetrics = exclusive.running ? exclusive.metrics : snapshot.exclusiveMetrics
         let processingSummary = snapshot.processingSummary, segmentNote = snapshot.segmentNote
         let unverifiedControls = snapshot.unverifiedControls
@@ -306,6 +500,7 @@ public final class ConnectionController {
         guard snapshot.connected else { return }
         let previous = snapshot.player
         snapshot.player = state
+        if state.error == nil { readerRetries = 0 } else if !reader.isRunning { retryReader() }
         do {
             if mode == .exclusive {
                 let assessment = SourceProcessingAssessment(state: state, source: source)
@@ -326,12 +521,13 @@ public final class ConnectionController {
                 }
                 snapshot.title = "Playback access needed"; snapshot.detail = error; publish(); return
             }
-            policy.trackChanged(id: state.trackID, playing: state.playing, observedAt: state.primaryObservedAt)
+            policy.trackChanged(id: state.trackID, playing: state.playing, now: clock(), observedAt: state.primaryObservedAt,
+                                position: state.position, duration: state.duration)
             if source == .appleMusic, manualRate == nil {
                 if let rate = state.localRate, state.playing {
                     let format = SourceFormat(rate: rate, bits: state.localBits, evidence: .localFile)
                     policy.useLocal(format); try apply(format)
-                } else if let detected = policy.current, detected.evidence != .decoder || snapshot.detectionError == nil {
+                } else if let detected = policy.current, !detected.evidence.isDecoder || snapshot.detectionError == nil {
                     try apply(detected)
                 } else {
                     snapshot.sourceFormat = nil
@@ -341,9 +537,10 @@ public final class ConnectionController {
         } catch { fail(error.localizedDescription) }
     }
     private func received(_ format: SourceFormat) {
-        guard snapshot.connected, source == .appleMusic, manualRate == nil, snapshot.player.localRate == nil,
-              snapshot.detectionError == nil else { return }
-        guard let accepted = policy.observe(format) else {
+        guard snapshot.connected, source == .appleMusic, manualRate == nil, snapshot.detectionError == nil else { return }
+        // During a local file, a diagnostic can still describe the next track.
+        guard snapshot.player.localRate == nil else { _ = policy.observe(format, now: clock()); return }
+        guard let accepted = policy.observe(format, now: clock()) else {
             if policy.current == nil {
                 snapshot.sourceFormat = nil
                 if mode == .exclusive {
@@ -425,10 +622,8 @@ public final class ConnectionController {
                 lastHardwareRead = Date()
                 hardwareMonitor?.watch(snapshot.devices)
             }
-            guard snapshot.connected else { publish(); return }
-            guard let output = snapshot.devices.first(where: { $0.uid == selectedUID }) else {
-                fail("The output was disconnected. Reconnect the device, then connect filo again."); return
-            }
+            guard snapshot.connected else { idle(); publish(); return }
+            guard let output = snapshot.devices.first(where: { $0.uid == selectedUID }) else { outputDisappeared(); return }
             snapshot.output = output
             guard let route = snapshot.devices.first(where: { $0.uid == lease.outputUID }) else {
                 fail("The music source route was disconnected. Reconnect filo after the device returns."); return
@@ -502,7 +697,7 @@ public final class ConnectionController {
             snapshot.needsAttention = true
             snapshot.title = "Source rate not supported"
             let guidance = format.evidence == .manual || format.evidence == .spotifyPolicy
-                ? "Disconnect to choose a supported rate."
+                ? "Choose a supported rate on the card."
                 : "Automatic matching will resume with a supported track."
             snapshot.detail = "Your output does not support \(format.rate / 1000) kHz. The output remains at \(output.rate / 1000) kHz. \(guidance)"
         }
@@ -522,7 +717,7 @@ public final class ConnectionController {
             snapshot.title = snapshot.detectionError == nil ? "Source format unknown" : "Automatic detection unavailable"
             snapshot.detail = snapshot.detectionError ?? (mode == .exclusive
                 ? "Automatic format evidence can arrive after playback starts. Choose a known track rate manually and connect before Play to arm early."
-                : "The output rate is unchanged. Waiting for a fresh format observation; disconnect to select a known rate manually.")
+                : "The output rate is unchanged. filo will match when Music reports a format. If you know the rate, choose it on the card.")
         } else if mode == .exclusive {
             if snapshot.exclusiveMetrics?.started == true {
                 snapshot.title = "Exclusive preview active"

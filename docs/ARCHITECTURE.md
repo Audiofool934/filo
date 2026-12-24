@@ -24,7 +24,7 @@ The [validation record](VALIDATION.md) holds the measurements.
 
 | Target or folder | Role |
 | --- | --- |
-| `Sources/FiloApp` | The menu bar app: status item, card (`MenuBarPanel`, `FiloView`), selections, permission preflight, and diagnostics (`AppModel`). |
+| `Sources/FiloApp` | The menu bar app: status item (`StatusItem`), card (`MenuBarPanel`, `FiloView`), the status text they share (`ConnectionStatus`), selections, login item, permission preflight, and diagnostics (`AppModel`). |
 | `Sources/FiloCore` | Everything else in Swift: connection state machine, device access, format detection, device lease, relay sessions, recovery journals, and laboratory verification. |
 | `Sources/FiloPCM` | The C realtime code: `Transport.c` for Direct relay and the laboratory, `Bridge.c` for Exclusive preview. |
 | `Sources/FiloLab` | `filo-lab`, the command-line audio laboratory bundled next to the app executable. |
@@ -45,6 +45,8 @@ A connected filo runs up to four processes:
 
 The helpers keep the app responsive while macOS shows an Automation prompt or a player is slow.
 The primary helper has a three-second response deadline and the supplemental helper ten seconds; a missed deadline stops the reader and shows an error.
+filo starts a stopped primary reader again after five seconds, then every 30 seconds.
+Before the first script, the primary helper checks Automation access and asks for it on another thread, so an open macOS prompt does not count as a missed deadline.
 Each script also carries its own Apple Event timeout of one or two seconds.
 Request generations keep a late reply from a stopped helper from reviving old state.
 
@@ -59,7 +61,24 @@ Inputs arrive from:
 - CoreAudio property listeners for the device list, default output, each device's nominal rate, liveness, streams, and physical formats, coalesced for 100 ms.
 - A poll timer while connected: every two seconds for Format matching and every second for the relay paths, with a full hardware refresh at least every ten seconds for drivers that miss notifications.
 - A 100 ms clock timer, running only while an Exclusive preview relay is active.
-- System sleep, which disconnects, and app termination, which disconnects synchronously.
+- System sleep and app termination, which both restore the output synchronously, and system wake.
+- Player launch and quit, which record the output rate at the time the player opened.
+
+## Staying connected
+
+The controller keeps what the user switched on as an intent: player, output UID, rate choice, and path.
+In Format matching, sleep and a missing output pause that intent instead of ending it.
+
+- **Sleep.** The lease is restored before the Mac sleeps, and hardware events are ignored until the wake notification, so a dark wake does not reconnect.
+- **Missing output.** The lease record is set aside, and filo reconnects one second after the output UID returns with one stereo stream.
+  A failed attempt is repeated after three seconds, up to three attempts.
+- **Default output moved first.** macOS can move the default output just before it removes a device.
+  A stop for an outside change becomes a pause if the device disappears within three seconds.
+- **User takeover.** While filo waits, a default output other than the one macOS fell back to cancels the intent.
+- **Unstable device.** After four reconnections in 60 seconds, filo stops with an error.
+- **Relaunch.** The app stores whether it was on and resumes the same intent at launch.
+
+The experimental paths never reconnect by themselves.
 
 ## Source format evidence
 
@@ -69,8 +88,9 @@ Every source format carries its evidence type, shown in Connection details.
 | --- | --- | --- |
 | Local file | The supplemental helper asks Music for the current track's file location and reads its header with `AVAudioFile`. | Returned with the track's persistent ID so it cannot attach to another track. Retried every five seconds while unknown. Takes precedence over decoder evidence. |
 | Music decoder | `DecoderMonitor` parses `ACAppleLosslessDecoder` "Input format" messages from `log stream`. | Only two-channel ALAC with a 16, 20, 24, or 32-bit source and a rate from 8 to 768 kHz. The log event's own timestamp is used, not its delivery time. |
+| Music decoder, buffered early | The same messages, logged after the current track's window. | Used once, for the next track only, after the current track reaches its end. |
 | Spotify music profile | A fixed policy. | Always 44.1 kHz, never described as detection. |
-| Manual selection | The user's choice in Settings. | Automatic detection is off. |
+| Manual selection | The user's choice on the card. | Automatic detection is off. |
 
 `FormatPolicy` associates decoder diagnostics with tracks:
 
@@ -78,6 +98,10 @@ Every source format carries its evidence type, shown in Connection details.
 - A unique rate seen up to two seconds before the playback-state notification can be associated with the new track.
 - Conflicting rates in one window make the source unknown for that window.
 - An observation already assigned to one track is never reused for the next.
+- An observation after the window is kept as the next track's likely rate.
+  A second, different candidate makes it ambiguous, and filo drops it.
+- The kept rate is applied only when the current track played to within 13 seconds of its end, as reported by Music within the last ten seconds.
+  Skipping discards it, and later evidence at a different rate makes the source unknown.
 
 Decoder messages carry no track identity, so this is a bounded heuristic, not authenticated metadata.
 It reduces known mistakes but cannot prove the association during rapid skips or prebuffering.
@@ -109,7 +133,8 @@ Player -> ordinary macOS output mix -> selected DAC
 
 The journal is `~/Library/Application Support/filo/connection.json`, written atomically with mode `0600` in a `0700` directory.
 It records the owner process ID; on launch and before connecting, a record whose owner is dead is restored, and one whose owner is alive blocks the new connection.
-If the device is missing or restoration fails, the record is kept for a later retry.
+If restoration fails, the record is kept for a later retry.
+If the device is missing, its record moves to `connection.waiting.json` in the same folder, so other outputs stay usable, and it is restored when that UID returns.
 
 ## Direct relay
 

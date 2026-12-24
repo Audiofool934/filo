@@ -29,12 +29,20 @@ final class MenuBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
+    /// The item's place on screen, or nil while macOS has not put it in the menu bar.
+    /// Right after launch, and when the user hides the item, its window sits elsewhere.
+    static func anchor(for button: NSStatusBarButton) -> (frame: NSRect, screen: NSScreen)? {
+        guard let window = button.window, let screen = window.screen else { return nil }
+        let frame = window.convertToScreen(button.convert(button.bounds, to: nil))
+        return frame.midY >= screen.visibleFrame.maxY - 1 ? (frame, screen) : nil
+    }
+
     func show(below button: NSStatusBarButton) {
-        guard let anchorWindow = button.window, let screen = anchorWindow.screen else { return }
-        let anchor = anchorWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let anchor = Self.anchor(for: button)
+        guard let screen = anchor?.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         let available = screen.visibleFrame.insetBy(dx: 8, dy: 8)
-        let x = min(max(anchor.midX - frame.width / 2, available.minX), available.maxX - frame.width)
-        let y = max(available.minY, min(anchor.minY - 8, available.maxY) - frame.height)
+        let x = anchor.map { min(max($0.frame.midX - frame.width / 2, available.minX), available.maxX - frame.width) } ?? available.maxX - frame.width
+        let y = max(available.minY, min(anchor.map { $0.frame.minY - 8 } ?? available.maxY, available.maxY) - frame.height)
         let scale = screen.backingScaleFactor
         setFrameOrigin(NSPoint(x: (x * scale).rounded() / scale, y: (y * scale).rounded() / scale))
         makeKeyAndOrderFront(nil)
@@ -60,7 +68,10 @@ final class MenuBarPanel: NSPanel {
 
 enum MenuBarIcon {
     /// The curved f from the app icon, simplified for a small monochrome template.
-    static func make() -> NSImage {
+    static let normal = make()
+    /// A dot at the lower right says that the card has something to explain.
+    static let attention = make(dot: true)
+    private static func make(dot: Bool = false) -> NSImage {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
             NSColor.black.setStroke()
             let stem = NSBezierPath()
@@ -72,6 +83,10 @@ enum MenuBarIcon {
             let cross = NSBezierPath()
             cross.move(to: NSPoint(x: 4.5, y: 9.1)); cross.line(to: NSPoint(x: 13.5, y: 9.1))
             cross.lineWidth = 1.8; cross.lineCapStyle = .round; cross.stroke()
+            if dot {
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 12.4, y: 1.6, width: 4.4, height: 4.4)).fill()
+            }
             return true
         }
         image.isTemplate = true

@@ -10,8 +10,10 @@ public enum MusicSource: String, Codable, CaseIterable, Identifiable {
 public enum FormatEvidence: String, Codable {
     case localFile = "Local file"
     case decoder = "Music decoder"
+    case decoderAhead = "Music decoder, buffered early"
     case spotifyPolicy = "Spotify music profile"
     case manual = "Manual selection"
+    var isDecoder: Bool { self == .decoder || self == .decoderAhead }
 }
 
 public struct SourceFormat: Codable, Equatable {
@@ -54,12 +56,26 @@ public struct FormatPolicy {
     private var assignedRate: Double?
     private var assignedEvents: [SourceFormat] = []
     private var discardedThrough = Date.distantPast
+    /// Music can decode the next track long before it plays, and may log it only then.
+    private var ahead: SourceFormat?
+    private var aheadIsAmbiguous = false
+    private struct Progress { let position: Double, duration: Double, at: Date }
+    private var progress: Progress?
+    private static let window: TimeInterval = 8
     public init() {}
 
-    public mutating func trackChanged(id: String?, playing: Bool, now: Date = Date(), observedAt: Date? = nil) {
+    public mutating func trackChanged(id: String?, playing: Bool, now: Date = Date(), observedAt: Date? = nil,
+                                      position: Double? = nil, duration: Double? = nil) {
         let resumedUnknown = playing && !self.playing && current == nil
+        let time = observedAt ?? now
+        let playedToItsEnd = self.playing && playing && id != trackID && reachedEnd(at: time)
         self.playing = playing
+        if playing, let position, let duration, position.isFinite, duration.isFinite, position >= 0, duration > 0 {
+            progress = Progress(position: position, duration: duration, at: time)
+        } else { progress = nil }
         guard id != trackID || resumedUnknown else { return }
+        let buffered = playedToItsEnd && !aheadIsAmbiguous ? ahead : nil
+        if id != trackID { ahead = nil; aheadIsAmbiguous = false }
         trackID = id; trackStarted = now; current = nil
         if let observedAt {
             let age = now.timeIntervalSince(observedAt)
@@ -78,20 +94,39 @@ public struct FormatPolicy {
             if transitionRates.count == 1 {
                 current = pending.last; assignedRate = current?.rate
                 rememberAssigned(pending, now: now)
+            } else if transitionRates.isEmpty, let buffered {
+                // Fresh evidence at another rate still makes this track unknown.
+                current = SourceFormat(rate: buffered.rate, bits: buffered.bits,
+                                       evidence: .decoderAhead, observedAt: buffered.observedAt)
+                transitionRates = [buffered.rate]; assignedRate = buffered.rate
             }
         }
         pending.removeAll()
     }
+    /// A chosen track can be any track. Only one that follows a finished track is the one Music buffered.
+    /// The allowance covers Music's longest crossfade, 12 seconds.
+    private func reachedEnd(at time: Date) -> Bool {
+        guard let progress else { return false }
+        let elapsed = time.timeIntervalSince(progress.at)
+        return elapsed >= 0 && elapsed <= 10 && progress.position + elapsed >= progress.duration - 13
+    }
+    private mutating func rememberAhead(_ format: SourceFormat) {
+        // Seeking can log the current track again, so its own rate does not contradict a later one.
+        if let ahead, ahead.rate != format.rate, ahead.rate != current?.rate { aheadIsAmbiguous = true }
+        ahead = format
+    }
     public mutating func observe(_ format: SourceFormat, now: Date = Date()) -> SourceFormat? {
         guard now.timeIntervalSince(format.observedAt) >= -0.1,
               now.timeIntervalSince(format.observedAt) <= 3 else { return nil }
+        let insideWindow = now.timeIntervalSince(trackStarted) <= Self.window
+        if playing, trackID != nil, !insideWindow { rememberAhead(format) }
         // A file read associated with the current track is stronger evidence than
         // an unassociated decoder diagnostic, including a possible prefetch.
         guard current?.evidence != .localFile else { return nil }
         pending.removeAll { now.timeIntervalSince($0.observedAt) > 3 }
         assignedEvents.removeAll { now.timeIntervalSince($0.observedAt) > 3 }
         guard format.observedAt > discardedThrough, !assignedEvents.contains(format) else { return nil }
-        guard playing, trackID != nil, now.timeIntervalSince(trackStarted) <= 8 else {
+        guard playing, trackID != nil, insideWindow else {
             pending.append(format)
             return nil
         }

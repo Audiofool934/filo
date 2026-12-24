@@ -42,7 +42,9 @@ private final class ControllerDevices: DeviceAccess {
 private final class ControllerReader: PlaybackReading {
     var onState: ((PlayerState) -> Void)?
     var requests = 0
-    func start(source: MusicSource, executable: URL) {}
+    var starts = 0
+    var isRunning = true
+    func start(source: MusicSource, executable: URL) { starts += 1; isRunning = true }
     func request() { requests += 1 }
     func stop() {}
 }
@@ -71,18 +73,30 @@ private final class ControllerFixture {
     let controller: ConnectionController
     var snapshot = ConnectionSnapshot()
     var snapshots: [ConnectionSnapshot] = []
-    init() {
+    /// Delayed work, run by the test instead of the clock.
+    var scheduled: [() -> Void] = []
+    /// Read and moved only on the controller queue.
+    var now = Date()
+    init(journalURL: URL? = nil, prepare: (ControllerDevices) -> Void = { _ in }) {
         let devices = ControllerDevices(), reader = ControllerReader()
         let monitor = ControllerMonitor(), processProbe = ControllerProcessProbe()
         self.devices = devices; self.reader = reader; self.monitor = monitor; self.processProbe = processProbe
-        controller = ConnectionController(access: devices, monitorFactory: { _ in monitor },
-                                          readerFactory: { _ in reader }, processList: processProbe.processes)
+        prepare(devices)
+        var enqueue: ((@escaping () -> Void) -> Void)?
+        let start = now
+        var time: () -> Date = { start }
+        controller = ConnectionController(access: devices, journalURL: journalURL, monitorFactory: { _ in monitor },
+                                          readerFactory: { _ in reader }, processList: processProbe.processes,
+                                          schedule: { _, work in enqueue?(work) }, clock: { time() })
+        enqueue = { [weak self] in self?.scheduled.append($0) }
+        time = { [weak self] in self?.now ?? start }
         controller.onSnapshot = { [weak self] in self?.snapshot = $0; self?.snapshots.append($0) }
     }
     func connect(source: MusicSource = .appleMusic) {
         controller.connect(source: source, outputUID: "dac", mode: .format, manualRate: nil,
                            executable: URL(fileURLWithPath: "/unused-fake-player"))
     }
+    func advance(_ seconds: TimeInterval) { controller.queue.async { self.now += seconds } }
     func send(_ state: PlayerState) {
         controller.queue.async { self.reader.onState?(state) }
     }
@@ -348,7 +362,7 @@ final class ConnectionControllerTests: XCTestCase {
         XCTAssertEqual(fixture.snapshot.title, "Source rate not supported")
         XCTAssertTrue(fixture.snapshot.needsAttention)
         XCTAssertTrue(fixture.snapshot.detail.contains("The output remains at"))
-        XCTAssertTrue(fixture.snapshot.detail.contains("Disconnect to choose a supported rate."))
+        XCTAssertTrue(fixture.snapshot.detail.contains("Choose a supported rate on the card."))
         XCTAssertFalse(fixture.snapshot.detail.contains("Automatic matching will resume"))
         XCTAssertTrue(fixture.devices.writes.isEmpty)
         XCTAssertEqual(try fixture.devices.rate(2), 48000)
@@ -369,5 +383,232 @@ final class ConnectionControllerTests: XCTestCase {
             XCTAssertEqual(fixture.devices.current, 1)
             XCTAssertEqual(fixture.devices.writes, failure == .beforeChange ? [] : [192000, 96000])
         }
+    }
+
+    // MARK: Staying connected
+
+    private func hardwareChanged(_ fixture: ControllerFixture, _ change: @escaping (ControllerDevices) -> Void = { _ in }) {
+        fixture.controller.queue.async { change(fixture.devices); fixture.controller.poll(requestPlayback: false) }
+        drain(fixture)
+    }
+    private func runScheduled(_ fixture: ControllerFixture) {
+        fixture.controller.queue.async { let work = fixture.scheduled; fixture.scheduled = []; work.forEach { $0() } }
+        drain(fixture)
+    }
+    private func temporaryJournal() -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder.appendingPathComponent("connection.json")
+    }
+    /// Unplugs the DAC while filo holds it at 44.1 kHz, as macOS does it: the default output falls back.
+    private func unplugged(_ fixture: ControllerFixture) -> OutputDevice {
+        fixture.connect(); drain(fixture)
+        fixture.send(PlayerState(playing: true, trackID: "A", localRate: 44100)); drain(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        let dac = fixture.devices.outputs[1]
+        hardwareChanged(fixture) { $0.outputs.removeLast(); $0.current = 1 }
+        return dac
+    }
+
+    func testUnpluggedOutputReconnectsAndRestoresItsOriginalRate() throws {
+        let journal = temporaryJournal(), fixture = ControllerFixture(journalURL: journal)
+        defer { fixture.controller.shutdown() }
+        var dac = unplugged(fixture)
+        XCTAssertFalse(fixture.snapshot.connected)
+        XCTAssertEqual(fixture.snapshot.waiting, .output)
+        XCTAssertNil(fixture.snapshot.error)
+        XCTAssertEqual(fixture.snapshot.title, "Waiting for dac")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
+        dac.id = 9
+        hardwareChanged(fixture) { $0.outputs.append(dac) }
+        XCTAssertFalse(fixture.snapshot.connected, "A returning device needs a moment")
+        runScheduled(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        XCTAssertNil(fixture.snapshot.waiting)
+        XCTAssertEqual(fixture.devices.current, 9)
+        fixture.controller.disconnect(); drain(fixture)
+        XCTAssertEqual(try fixture.devices.rate(9), 96000)
+        XCTAssertEqual(fixture.devices.current, 1)
+        XCTAssertNil(fixture.snapshot.error)
+    }
+    func testAnotherOutputWorksWhileAnUnpluggedOneWaitsForRestoration() throws {
+        let journal = temporaryJournal(), fixture = ControllerFixture(journalURL: journal)
+        defer { fixture.controller.shutdown() }
+        let dac = unplugged(fixture)
+        fixture.controller.connect(source: .appleMusic, outputUID: "speakers", mode: .format, manualRate: 44100,
+                                   executable: URL(fileURLWithPath: "/unused-fake-player")); drain(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        XCTAssertNil(fixture.snapshot.error)
+        fixture.controller.disconnect(); drain(fixture)
+        XCTAssertEqual(try fixture.devices.rate(1), 48000)
+        // The record survives a relaunch and is applied when the DAC returns, without connecting to it.
+        let later = ControllerFixture(journalURL: journal) { $0.outputs.removeLast() }
+        defer { later.controller.shutdown() }
+        hardwareChanged(later)
+        XCTAssertNil(later.snapshot.error)
+        hardwareChanged(later) { $0.outputs.append(dac) }
+        XCTAssertFalse(later.snapshot.connected)
+        XCTAssertNil(later.snapshot.error)
+        XCTAssertEqual(try later.devices.rate(2), 96000)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: journal.deletingLastPathComponent().path), [])
+    }
+    func testRecordFromAnEarlierVersionNoLongerBlocksOtherOutputs() throws {
+        let journal = temporaryJournal()
+        try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"ownerPID":0,"outputUID":"gone","originalDefaultUID":"gone","originalRate":48000,"lastRate":44100,"changedDefault":false}"#.utf8).write(to: journal)
+        let fixture = ControllerFixture(journalURL: journal)
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        XCTAssertNil(fixture.snapshot.error)
+    }
+    func testChoosingAnotherOutputWhileWaitingKeepsFiloOff() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        let dac = unplugged(fixture)
+        var headphones = dac; headphones.id = 3; headphones.uid = "headphones"
+        fixture.advance(10)
+        hardwareChanged(fixture) { $0.outputs.append(headphones); $0.current = 3 }
+        XCTAssertNil(fixture.snapshot.waiting)
+        XCTAssertEqual(fixture.snapshot.detail, "You chose another output, so filo stayed off.")
+        hardwareChanged(fixture) { $0.outputs.append(dac) }
+        runScheduled(fixture)
+        XCTAssertFalse(fixture.snapshot.connected)
+        XCTAssertEqual(fixture.devices.current, 3)
+    }
+    func testDefaultOutputMovingJustBeforeRemovalCountsAsUnplugging() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        let dac = fixture.devices.outputs[1]
+        hardwareChanged(fixture) { $0.current = 1 }
+        XCTAssertFalse(fixture.snapshot.connected)
+        XCTAssertNotNil(fixture.snapshot.error)
+        hardwareChanged(fixture) { $0.outputs.removeLast() }
+        XCTAssertEqual(fixture.snapshot.waiting, .output)
+        XCTAssertNil(fixture.snapshot.error)
+        hardwareChanged(fixture) { $0.outputs.append(dac) }
+        runScheduled(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+    }
+    func testOutsideRouteChangeStaysOff() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        hardwareChanged(fixture) { $0.current = 1 }
+        hardwareChanged(fixture); runScheduled(fixture)
+        XCTAssertFalse(fixture.snapshot.connected)
+        XCTAssertNil(fixture.snapshot.waiting)
+        XCTAssertTrue(fixture.snapshot.error?.contains("outside filo") == true)
+        XCTAssertEqual(fixture.devices.current, 1)
+    }
+    func testSleepRestoresTheOutputAndWakeReconnects() throws {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        fixture.send(PlayerState(playing: true, trackID: "A", localRate: 44100)); drain(fixture)
+        fixture.controller.sleep()
+        XCTAssertEqual(try fixture.devices.rate(2), 96000, "Restored before sleep() returns")
+        XCTAssertEqual(fixture.devices.current, 1)
+        drain(fixture)
+        XCTAssertEqual(fixture.snapshot.waiting, .sleep)
+        hardwareChanged(fixture); runScheduled(fixture)
+        XCTAssertFalse(fixture.snapshot.connected, "A dark wake must not reconnect")
+        fixture.controller.wake(); drain(fixture); runScheduled(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        XCTAssertEqual(fixture.devices.current, 2)
+    }
+    func testReconnectingCanBeTurnedOffOrCancelled() {
+        let manual = ControllerFixture()
+        defer { manual.controller.shutdown() }
+        manual.controller.setReconnects(false)
+        _ = unplugged(manual)
+        XCTAssertNil(manual.snapshot.waiting)
+        XCTAssertNotNil(manual.snapshot.error)
+        let cancelled = ControllerFixture()
+        defer { cancelled.controller.shutdown() }
+        let dac = unplugged(cancelled)
+        cancelled.controller.disconnect(); drain(cancelled)
+        XCTAssertNil(cancelled.snapshot.waiting)
+        hardwareChanged(cancelled) { $0.outputs.append(dac) }
+        runScheduled(cancelled)
+        XCTAssertFalse(cancelled.snapshot.connected)
+    }
+    func testAnOutputThatKeepsDroppingIsNotChasedForever() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        let dac = unplugged(fixture)
+        for _ in 0..<4 {
+            hardwareChanged(fixture) { $0.outputs.append(dac) }
+            runScheduled(fixture)
+            XCTAssertTrue(fixture.snapshot.connected)
+            hardwareChanged(fixture) { $0.outputs.removeLast(); $0.current = 1 }
+        }
+        XCTAssertNil(fixture.snapshot.waiting)
+        XCTAssertTrue(fixture.snapshot.error?.contains("keeps disconnecting") == true)
+    }
+    func testLaunchResumesWhenTheOutputAppears() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        let dac = fixture.devices.outputs[1]
+        fixture.controller.queue.async { fixture.devices.outputs.removeLast() }
+        fixture.controller.resume(source: .appleMusic, outputUID: "dac", outputName: "DAC", manualRate: 48000,
+                                  executable: URL(fileURLWithPath: "/unused-fake-player")); drain(fixture)
+        XCTAssertEqual(fixture.snapshot.title, "Waiting for DAC")
+        hardwareChanged(fixture) { $0.outputs.append(dac) }
+        runScheduled(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        XCTAssertEqual(fixture.snapshot.output?.rate, 48000)
+    }
+    func testStoppedPlayerReaderAndDetectionRestart() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        fixture.controller.queue.async { fixture.reader.isRunning = false }
+        fixture.send(PlayerState(error: "Playback reader timed out.")); drain(fixture)
+        XCTAssertTrue(fixture.snapshot.connected)
+        runScheduled(fixture)
+        XCTAssertEqual(fixture.reader.starts, 2)
+        fixture.controller.queue.async { fixture.monitor.onError?("Stopped") }; drain(fixture)
+        XCTAssertEqual(fixture.snapshot.detectionError, "Stopped")
+        runScheduled(fixture)
+        XCTAssertNil(fixture.snapshot.detectionError)
+        // Work scheduled for an ended connection must not touch the next one.
+        fixture.controller.queue.async { fixture.monitor.onError?("Stopped again") }; drain(fixture)
+        fixture.connect(); drain(fixture)
+        let starts = fixture.reader.starts
+        runScheduled(fixture)
+        XCTAssertEqual(fixture.reader.starts, starts)
+    }
+    func testDecoderLogDuringALocalFileMatchesTheNextStreamedTrack() throws {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        let start = fixture.now
+        func state(_ id: String, at seconds: Double, position: Double, rate: Double? = nil) -> PlayerState {
+            PlayerState(playing: true, trackID: id, localRate: rate, primaryObservedAt: start.addingTimeInterval(seconds),
+                        position: position, duration: 100)
+        }
+        fixture.send(state("A", at: 0, position: 0, rate: 44100)); drain(fixture)
+        fixture.advance(60)
+        fixture.controller.queue.async {
+            fixture.monitor.onFormat?(SourceFormat(rate: 192000, bits: 24, evidence: .decoder, observedAt: start.addingTimeInterval(60)))
+        }
+        drain(fixture)
+        XCTAssertEqual(try fixture.devices.rate(2), 44100, "The current track keeps its own rate")
+        fixture.advance(39); fixture.send(state("A", at: 99, position: 99, rate: 44100)); drain(fixture)
+        fixture.advance(1); fixture.send(state("B", at: 100, position: 0)); drain(fixture)
+        XCTAssertEqual(fixture.snapshot.sourceFormat?.evidence, .decoderAhead)
+        XCTAssertEqual(fixture.snapshot.sourceFormat?.rate, 192000)
+        XCTAssertEqual(try fixture.devices.rate(2), 192000)
+    }
+    func testLocalFileNoteUsesTheRateFromWhenThePlayerOpened() {
+        let fixture = ControllerFixture()
+        defer { fixture.controller.shutdown() }
+        fixture.connect(); drain(fixture)
+        XCTAssertEqual(fixture.snapshot.playerOpenRate, 48000, "The default output before filo connected")
+        fixture.send(PlayerState(playing: true, trackID: "A", localRate: 44100)); drain(fixture)
+        fixture.controller.playerQuit(.appleMusic); fixture.controller.playerOpened(.appleMusic); drain(fixture)
+        XCTAssertEqual(fixture.snapshot.playerOpenRate, 44100)
     }
 }

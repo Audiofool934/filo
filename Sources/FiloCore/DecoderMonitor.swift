@@ -62,7 +62,7 @@ public final class DecoderMonitor {
         process.terminationHandler = { [weak self] _ in
             self?.queue.async { [weak self] in
                 guard let self, self.generation == generation else { return }
-                self.onError?("Music format detection stopped. Disconnect and reconnect filo.")
+                self.onError?("Music format detection stopped. filo will try again.")
             }
         }
         self.process = process; self.pipe = pipe; self.errors = errors
